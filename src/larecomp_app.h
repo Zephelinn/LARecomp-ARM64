@@ -11,6 +11,10 @@
 #include "mc_engine/graphics_button.h"
 #include "spdlog_console.h"
 #include "larecomp_log.h"
+#if defined(__APPLE__)
+#include <SDL3/SDL_messagebox.h>
+#include <rex/filesystem.h>
+#endif
 #include "crash_handler.h"
 #include "achievement_metadata.h"
 #include "mc_engine/hooks/hooks.h"
@@ -30,6 +34,7 @@ REXCVAR_DECLARE(bool, mcla_native_gfx_own_swapchain);
 #include "mc_engine/guest_profiler.h"
 #include "mc_engine/pause_menu.h"
 #include "mc_engine/online/identity/identity_store.h"
+#include "mc_engine/online/online_garage.h"
 #include "mc_engine/online/identity/identity_ui.h"
 #include "mc_engine/online/online_toast.h"
 #include "mc_engine/online/server_browser/browser_ui.h"
@@ -45,6 +50,7 @@ REXCVAR_DECLARE(bool, mcla_native_gfx_own_swapchain);
 #include "mc_engine/ui/imgui_theme.h"
 #include "mc_engine/ui/debug_overlay.h"
 #include "mc_engine/ui/controller_toast.h"
+#include "mc_engine/ui/fps_counter.h"
 #include "mc_engine/ui/settings.h"
 #include "mc_engine/ui/achievements.h"
 #include <rex/ui/keybinds.h>
@@ -468,6 +474,7 @@ class LarecompApp : public rex::ReXApp {
             }
           });
       mcla::ui::StartControllerToasts(imgui_drawer());
+      mcla::ui::StartFpsCounter(imgui_drawer());
     }
 
 #if defined(LARECOMP_HAS_GPU)
@@ -476,7 +483,19 @@ class LarecompApp : public rex::ReXApp {
     // The base has already built the ImGui drawer on CreateOverlayDrawer's
     // drawer; the renderer runs its passes from here on.
     if (mcla::gpu::Enabled()) {
-      return mcla::gpu::Startup(window(), app_context(), imgui_drawer());
+      const bool gpu_ok = mcla::gpu::Startup(window(), app_context(), imgui_drawer());
+#if defined(__APPLE__)
+      // macos: no terminal to read; say what failed and where the log and files are before the app closes.
+      if (!gpu_ok) {
+        const std::string folder = rex::filesystem::GetExecutableFolder().string();
+        const std::string text =
+            "The renderer could not start.\n\nCheck that the shader pack is at\n" + folder +
+            "/assets/mcla_shaders.v8.pack\nand the game files are in\n" + folder +
+            "/game\n\nThe log is " + folder + "/log.txt";
+        SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Midnight Club LA", text.c_str(), nullptr);
+      }
+#endif
+      return gpu_ok;
     }
 #endif
 
@@ -565,6 +584,8 @@ class LarecompApp : public rex::ReXApp {
   }
 
   void OnConfigurePaths(rex::PathConfig& paths) override {
+    // SYSTEM LINK > ONLINE GARAGE: this run saves to its own folder (mc_engine/online/online_garage.cpp).
+    larecomp::OnlineGarageConfigurePaths(paths.user_data_root);
     // The MCLA settings panel saves here, as the SDK's overlay does.
     settings_config_path_ = paths.config_path;
     const auto root = ExeDir();

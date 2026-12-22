@@ -64,6 +64,7 @@ class BindlessHeap;
 class GuestLayout;
 class PassTiming;
 class PostAa;
+class FrameGen;
 class ResolveCache;
 class Samplers;
 class TextureCache;
@@ -80,6 +81,8 @@ class Scene {
                   GeometryCache& geometry, EdramTargets& edram, TextureCache& textures,
                   ResolveCache& resolve, const GuestLayout& layout, const BindlessHeap& heap,
                   PassTiming& pass_timing, PostAa& post);
+  // android: frame generation's capture of the scene at the composite record (framegen.h).
+  void SetFrameGen(FrameGen* framegen) { framegen_ = framegen; }
 
   // The Renderer opened the frame's first list (frame slot `slot`).
   void BeginFrame(plume::RenderCommandList* list, uint32_t slot);
@@ -348,6 +351,7 @@ class Scene {
   uint32_t last_color0_width_ = 0;
   uint32_t last_color0_height_ = 0;
   PostAa* post_ = nullptr;  // the scene's anti-aliasing at the composite record
+  FrameGen* framegen_ = nullptr;  // android: the scene's copy for frame generation
 
   // The last draw's lookups: consecutive draws mostly name
   // the same targets, shaders and pipeline. Each memo holds only while what it

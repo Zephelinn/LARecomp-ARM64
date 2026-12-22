@@ -9,7 +9,13 @@
 
 // The active backend's version of `call`. With one backend in the build there
 // is nothing to choose.
-#if defined(LARECOMP_GPU_HAS_D3D12) && defined(LARECOMP_GPU_HAS_VULKAN)
+#if defined(LARECOMP_GPU_HAS_METAL) && defined(LARECOMP_GPU_HAS_VULKAN)
+// macos: Metal and Vulkan (MoltenVK).
+#define MCLA_GPU_ACTIVE(call) \
+  (::mcla::gpu::ActiveBackend() == ::mcla::gpu::Backend::kMetal ? metal::call : vulkan::call)
+#elif defined(LARECOMP_GPU_HAS_METAL)
+#define MCLA_GPU_ACTIVE(call) metal::call
+#elif defined(LARECOMP_GPU_HAS_D3D12) && defined(LARECOMP_GPU_HAS_VULKAN)
 #define MCLA_GPU_ACTIVE(call) \
   (::mcla::gpu::ActiveBackend() == ::mcla::gpu::Backend::kD3D12 ? d3d12::call : vulkan::call)
 #elif defined(LARECOMP_GPU_HAS_D3D12)
@@ -30,6 +36,9 @@ void SelectBackend(Backend backend) {
 }
 
 const char* BackendName(Backend backend) {
+  if (backend == Backend::kMetal) {
+    return "Metal";
+  }
   return backend == Backend::kD3D12 ? "D3D12" : "Vulkan";
 }
 
@@ -46,6 +55,12 @@ bool ParseBackend(std::string_view text, Backend& out) {
     out = Backend::kVulkan;
     return true;
   }
+#if defined(LARECOMP_GPU_HAS_METAL)
+  if (text == "metal") {
+    out = Backend::kMetal;
+    return true;
+  }
+#endif
   return false;
 }
 

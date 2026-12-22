@@ -68,7 +68,9 @@ bool FrameTrace::ShouldTrace(uint64_t frames) {
     --frames_left_;
     return Open(frames);
   }
-  if (request_next_.exchange(false, std::memory_order_acq_rel)) {
+  // A plain load first: an atomic exchange on every record (thousands a frame) cost the render thread
+  // 4.5 % on a Galaxy S22+ while nothing was ever requested.
+  if (request_next_.load(std::memory_order_relaxed) && request_next_.exchange(false, std::memory_order_acq_rel)) {
     armed_next_ = true;
     requested_at_ = frames;
   }

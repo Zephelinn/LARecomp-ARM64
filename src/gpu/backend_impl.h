@@ -65,4 +65,33 @@ int64_t DeviceRemovedReason(plume::RenderDevice* device);
 }  // namespace vulkan
 #endif
 
+#if defined(LARECOMP_GPU_HAS_METAL)
+// macos: Plume's Metal backend (backend_metal.cpp, the only unit that includes plume_metal.h).
+namespace metal {
+bool EnableDebugLayer();
+void InstallDebugMessageSink(plume::RenderDevice* device);
+void* CaptureDebugDevice(plume::RenderDevice* device);
+void ReportLiveObjects(void* debug_device);
+void ReleaseDebugDevice(void* debug_device);
+std::unique_ptr<plume::RenderInterface> CreateInterface();
+bool IsNullBacked(const plume::RenderTexture* texture);
+bool IsNullBacked(const plume::RenderTextureView* view);
+bool IsNullBacked(const plume::RenderBuffer* buffer);
+bool IsNullBacked(const plume::RenderPipeline* graphics_pipeline);
+bool IsNullBackedCompute(const plume::RenderPipeline* compute_pipeline);
+bool IsNullBacked(const plume::RenderPipelineLayout* layout);
+bool IsNullBacked(const plume::RenderShader* shader);
+bool IsNullBacked(const plume::RenderSampler* sampler);
+bool IsNullBacked(const plume::RenderQueryPool* pool);
+bool IsNullBacked(const plume::RenderCommandQueue* queue);
+bool IsNullBacked(const plume::RenderFramebuffer* framebuffer);
+bool DescriptorSetAllocated(const plume::RenderDescriptorSet* set, uint32_t view_count,
+                            uint32_t sampler_count);
+bool TimestampsSupported(plume::RenderDevice* device);
+std::string DescribeDevice(plume::RenderDevice* device);
+VideoMemory QueryVideoMemory(plume::RenderDevice* device);
+int64_t DeviceRemovedReason(plume::RenderDevice* device);
+}  // namespace metal
+#endif
+
 }  // namespace mcla::gpu::backend

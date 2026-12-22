@@ -1,0 +1,391 @@
+diff --git a/plume_apple.mm b/plume_apple.mm
+index 1384fe9..d3dd527 100644
+--- a/plume_apple.mm
++++ b/plume_apple.mm
+@@ -28,6 +28,8 @@ static uint32_t plumeGetEntryProperty(io_registry_entry_t entry, CFStringRef pro
+     return value;
+ }
+ 
++extern "C" double plume_apple_scale_factor() __attribute__((weak));  // mcla
++
+ namespace plume {
+     RenderDeviceVendor getRenderDeviceVendor(uint64_t registryID) {
+         io_service_t entry = IOServiceGetMatchingService(MACH_PORT_NULL, IORegistryEntryIDMatching(registryID));
+@@ -48,6 +50,12 @@ namespace plume {
+ 
+     CGFloat getScaleFactor(NSWindow *nsWindow) {
+ #ifdef PLUME_APPLE_RETINA_ENABLED
++        // mcla: the app may render below the backing scale (a non-Retina SDL window); it says which scale its
++        // window's drawable has. 0 or no hook: the backing scale.
++        if (plume_apple_scale_factor) {
++            const double scale = plume_apple_scale_factor();
++            if (scale > 0.0) return scale;
++        }
+         return [nsWindow backingScaleFactor];
+ #else
+         return 1.0f;
+diff --git a/plume_metal.cpp b/plume_metal.cpp
+index 5d02c4c..19d011a 100644
+--- a/plume_metal.cpp
++++ b/plume_metal.cpp
+@@ -15,7 +15,10 @@
+ #include <CoreFoundation/CoreFoundation.h>
+ 
+ #include <algorithm>
++#include <cstring>
+ #include <mutex>
++#include <string>
++#include <vector>
+ 
+ #include "plume_metal.h"
+ 
+@@ -368,7 +371,9 @@ namespace plume {
+             case RenderFormat::D32_FLOAT_S8_UINT:
+                 return MTL::PixelFormatDepth32Float_Stencil8;
+             case RenderFormat::D24_UNORM_S8_UINT:
+-                return MTL::PixelFormatDepth24Unorm_Stencil8;
++                // mcla: Apple GPUs have no 24-bit depth (depth24Stencil8PixelFormatSupported is false); MoltenVK
++                // substitutes the same format.
++                return MTL::PixelFormatDepth32Float_Stencil8;
+             case RenderFormat::R11G11B10_FLOAT:
+                 return MTL::PixelFormatRG11B10Float;
+             case RenderFormat::B5G5R5A1_UNORM:
+@@ -1117,7 +1122,10 @@ namespace plume {
+             MTL::ArgumentDescriptor *argumentDesc = MTL::ArgumentDescriptor::alloc()->init();
+             argumentDesc->setDataType(mapDataType(lastRange.type));
+             argumentDesc->setIndex(lastRange.binding);
+-            argumentDesc->setArrayLength(device->capabilities.maxTextureSize);
++            // mcla: the array as long as the set's boundless range (32768 textures in this renderer), not
++            // maxTextureSize (16384): the argument buffer is sized from this, and descriptors past it were
++            // written beyond the buffer's end.
++            argumentDesc->setArrayLength(std::max({desc.boundlessRangeSize, lastRange.count, 1U}));
+ 
+             if (lastRange.type == RenderDescriptorRangeType::TEXTURE) {
+                 argumentDesc->setTextureType(MTL::TextureType2D);
+@@ -1262,9 +1270,15 @@ namespace plume {
+ 
+         MTL::TextureUsage usage = mapTextureUsage(desc.flags);
+         // Add shader write usage if this texture might be used as a resolve target
+-        if (desc.multisampling.sampleCount == 1 && (usage & MTL::TextureUsageRenderTarget)) {
++        // mcla: not for depth formats, which Apple GPUs cannot write from a shader.
++        if (desc.multisampling.sampleCount == 1 && (usage & MTL::TextureUsageRenderTarget) && !RenderFormatIsDepth(desc.format)) {
+             usage |= MTL::TextureUsageShaderWrite;
+         }
++        // mcla: a depth-stencil texture gets a stencil view (X32_Stencil8, MetalTextureView), a different
++        // pixel format than its own.
++        if (RenderFormatIsStencil(desc.format)) {
++            usage |= MTL::TextureUsagePixelFormatView;
++        }
+         descriptor->setUsage(usage);
+ 
+         this->mtl = device->mtl->newTexture(descriptor);
+@@ -1309,7 +1323,8 @@ namespace plume {
+         if (desc.planeSlice != 0) {
+             // The stencil plane of a depth-stencil texture.
+             assert((desc.planeSlice == 1) && RenderFormatIsStencil(texture->desc.format) && "Only depth-stencil textures have a second plane.");
+-            viewFormat = (texture->desc.format == RenderFormat::D24_UNORM_S8_UINT) ? MTL::PixelFormatX24_Stencil8 : MTL::PixelFormatX32_Stencil8;
++            // mcla: D24_UNORM_S8_UINT is Depth32Float_Stencil8 here (mapPixelFormat), so its stencil is X32_Stencil8.
++            viewFormat = MTL::PixelFormatX32_Stencil8;
+         }
+ 
+         this->texture = texture->mtl->newTextureView(
+@@ -1367,14 +1382,32 @@ namespace plume {
+         assert(format == RenderShaderFormat::METAL);
+ 
+         this->format = format;
++        this->library = nullptr;
+ 
+         MetalAutoreleasePool releasePool;
+         functionName = (entryPointName != nullptr) ? NS::String::string(entryPointName, NS::UTF8StringEncoding) : MTLSTR("");
+         functionName->retain();
+ 
+         NS::Error *error = nullptr;
+-        const dispatch_data_t dispatchData = dispatch_data_create(data, size, dispatch_get_main_queue(), ^{});
+-        library = device->mtl->newLibrary(dispatchData, &error);
++        // mcla: a compiled metallib starts with "MTLB"; anything else is MSL source (SPIRV-Cross output,
++        // translated at run time), compiled here with the options MoltenVK uses for the same SPIR-V:
++        // MSL 3.0, no fast math (the shaders test for NaN), invariance kept for [[invariant]] positions.
++        if (size >= 4 && memcmp(data, "MTLB", 4) == 0) {
++            const dispatch_data_t dispatchData = dispatch_data_create(data, size, dispatch_get_main_queue(), ^{});
++            library = device->mtl->newLibrary(dispatchData, &error);
++        } else {
++            const std::string source(static_cast<const char *>(data), size_t(size));
++            NS::String *sourceString = NS::String::string(source.c_str(), NS::UTF8StringEncoding);
++            MTL::CompileOptions *options = MTL::CompileOptions::alloc()->init();
++            options->setLanguageVersion(MTL::LanguageVersion3_0);
++            options->setFastMathEnabled(false);
++            options->setPreserveInvariance(true);
++            library = device->mtl->newLibrary(sourceString, options, &error);
++            options->release();
++            if (library != nullptr) {
++                error = nullptr; // warnings only
++            }
++        }
+ 
+         if (error != nullptr) {
+             fprintf(stderr, "MTLDevice newLibraryWithSource: failed with error %s.\n", error->localizedDescription()->utf8String());
+@@ -3035,7 +3068,19 @@ namespace plume {
+             const uint32_t blockWidth = RenderFormatBlockWidth(dstTexture->desc.format);
+ 
+             // Use actual dimensions for the copy size
+-            const MTL::Size size = { srcLocation.placedFootprint.width, srcLocation.placedFootprint.height, srcLocation.placedFootprint.depth};
++            // mcla: clamped to the mip level (a block-compressed mip smaller than a block is uploaded as a
++            // whole block; Metal refuses a copy past the level's edge).
++            const uint32_t mipLevel = dstLocation.subresource.mipLevel;
++            const NS::UInteger mipWidth = std::max<NS::UInteger>(dstTexture->mtl->width() >> mipLevel, 1);
++            const NS::UInteger mipHeight = std::max<NS::UInteger>(dstTexture->mtl->height() >> mipLevel, 1);
++            const NS::UInteger mipDepth = (dstTexture->mtl->textureType() == MTL::TextureType3D) ? std::max<NS::UInteger>(dstTexture->mtl->depth() >> mipLevel, 1) : 1;
++            const MTL::Size size = {
++                std::min<NS::UInteger>(srcLocation.placedFootprint.width, mipWidth > dstX ? mipWidth - dstX : 0),
++                std::min<NS::UInteger>(srcLocation.placedFootprint.height, mipHeight > dstY ? mipHeight - dstY : 0),
++                std::min<NS::UInteger>(srcLocation.placedFootprint.depth, mipDepth > dstZ ? mipDepth - dstZ : 0)};
++            if (size.width == 0 || size.height == 0 || size.depth == 0) {
++                return;
++            }
+ 
+             const uint32_t horizontalBlocks = (srcLocation.placedFootprint.rowWidth + blockWidth - 1) / blockWidth;
+             const uint32_t verticalBlocks = (srcLocation.placedFootprint.height + blockWidth - 1) / blockWidth;
+@@ -3057,6 +3102,35 @@ namespace plume {
+                 dstOrigin
+             );
+             activeBlitEncoder->popDebugGroup();
++        } else if (dstLocation.type == RenderTextureCopyType::PLACED_FOOTPRINT && srcLocation.type == RenderTextureCopyType::SUBRESOURCE) {
++            // mcla: texture to buffer (a readback), the reverse of the case above.
++            assert(dstBuffer != nullptr);
++            assert(srcTexture != nullptr);
++
++            const uint32_t blockWidth = RenderFormatBlockWidth(srcTexture->desc.format);
++            const uint32_t horizontalBlocks = (dstLocation.placedFootprint.rowWidth + blockWidth - 1) / blockWidth;
++            const uint32_t verticalBlocks = (dstLocation.placedFootprint.height + blockWidth - 1) / blockWidth;
++            const uint32_t bytesPerRow = horizontalBlocks * RenderFormatSize(srcTexture->desc.format);
++            const uint32_t bytesPerImage = bytesPerRow * verticalBlocks;
++
++            MTL::Origin srcOrigin = { 0, 0, 0 };
++            MTL::Size size = { dstLocation.placedFootprint.width, dstLocation.placedFootprint.height, dstLocation.placedFootprint.depth };
++            if (srcBox != nullptr) {
++                srcOrigin = { NS::UInteger(srcBox->left), NS::UInteger(srcBox->top), NS::UInteger(srcBox->front) };
++                size = { NS::UInteger(srcBox->right - srcBox->left), NS::UInteger(srcBox->bottom - srcBox->top), NS::UInteger(srcBox->back - srcBox->front) };
++            }
++
++            activeBlitEncoder->copyFromTexture(
++                srcTexture->mtl,
++                srcLocation.subresource.arrayIndex,
++                srcLocation.subresource.mipLevel,
++                srcOrigin,
++                size,
++                dstBuffer->mtl,
++                dstLocation.placedFootprint.offset,
++                bytesPerRow,
++                bytesPerImage
++            );
+         } else {
+             assert(dstTexture != nullptr);
+             assert(srcTexture != nullptr);
+@@ -3642,35 +3716,44 @@ namespace plume {
+             return;
+         }
+ 
++        // mcla: one useResources call per usage instead of one useResource per resource (bindless sets of
++        // thousands of textures, ~180 encoders a frame; the per-call cost is what macOS 14 pays without
++        // residency sets).
++        thread_local std::vector<const MTL::Resource*> readResources;
++        thread_local std::vector<const MTL::Resource*> readWriteResources;
++        readResources.clear();
++        readWriteResources.clear();
++        {
++            std::lock_guard lock(device->resourcesMutex);
++            readWriteResources.insert(readWriteResources.end(), device->gpuAddressableResources.begin(), device->gpuAddressableResources.end());
++        }
++        for (const auto* descriptorSet : currentEncoderDescriptorSets) {
++            for (const auto& entry : descriptorSet->resourceEntries) {
++                if (entry.resource != nullptr) {
++                    if (mapResourceUsage(entry.type) & MTL::ResourceUsageWrite) {
++                        readWriteResources.push_back(entry.resource);
++                    } else {
++                        readResources.push_back(entry.resource);
++                    }
++                }
++            }
++        }
++
+         if (isCompute) {
+             auto* computeEncoder = static_cast<MTL::ComputeCommandEncoder*>(encoder);
+-            {
+-                std::lock_guard lock(device->resourcesMutex);
+-                for (const auto* resource : device->gpuAddressableResources) {
+-                    computeEncoder->useResource(resource, MTL::ResourceUsageRead | MTL::ResourceUsageWrite);
+-                }
++            if (!readWriteResources.empty()) {
++                computeEncoder->useResources(readWriteResources.data(), readWriteResources.size(), MTL::ResourceUsageRead | MTL::ResourceUsageWrite);
+             }
+-            for (const auto* descriptorSet : currentEncoderDescriptorSets) {
+-                for (const auto& entry : descriptorSet->resourceEntries) {
+-                    if (entry.resource != nullptr) {
+-                        computeEncoder->useResource(entry.resource, mapResourceUsage(entry.type));
+-                    }
+-                }
++            if (!readResources.empty()) {
++                computeEncoder->useResources(readResources.data(), readResources.size(), MTL::ResourceUsageRead);
+             }
+         } else {
+             auto* renderEncoder = static_cast<MTL::RenderCommandEncoder*>(encoder);
+-            {
+-                std::lock_guard lock(device->resourcesMutex);
+-                for (const auto* resource : device->gpuAddressableResources) {
+-                    renderEncoder->useResource(resource, MTL::ResourceUsageRead | MTL::ResourceUsageWrite);
+-                }
++            if (!readWriteResources.empty()) {
++                renderEncoder->useResources(readWriteResources.data(), readWriteResources.size(), MTL::ResourceUsageRead | MTL::ResourceUsageWrite, MTL::RenderStageVertex | MTL::RenderStageFragment);
+             }
+-            for (const auto* descriptorSet : currentEncoderDescriptorSets) {
+-                for (const auto& entry : descriptorSet->resourceEntries) {
+-                    if (entry.resource != nullptr) {
+-                        renderEncoder->useResource(entry.resource, mapResourceUsage(entry.type), MTL::RenderStageVertex | MTL::RenderStageFragment);
+-                    }
+-                }
++            if (!readResources.empty()) {
++                renderEncoder->useResources(readResources.data(), readResources.size(), MTL::ResourceUsageRead, MTL::RenderStageVertex | MTL::RenderStageFragment);
+             }
+         }
+     }
+diff --git a/plume_render_interface.h b/plume_render_interface.h
+index c03eb63..3070667 100644
+--- a/plume_render_interface.h
++++ b/plume_render_interface.h
+@@ -103,6 +103,10 @@ namespace plume {
+ 
+         // Only valid if displayTiming is enabled in capabilities.
+         virtual uint32_t getRefreshRate() const = 0;
++
++        // android: the earliest time (CLOCK_MONOTONIC ns) the next present may be shown; that present only.
++        // Ignored without displayTiming in capabilities.
++        virtual void setNextPresentTime(uint64_t desiredPresentTimeNs) { (void)desiredPresentTimeNs; }
+     };
+ 
+     struct RenderFramebuffer {
+diff --git a/plume_vulkan.cpp b/plume_vulkan.cpp
+index d3b161e..c6652a3 100644
+--- a/plume_vulkan.cpp
++++ b/plume_vulkan.cpp
+@@ -31,6 +31,9 @@
+ // TODO:
+ // - Fix resource pools.
+ 
++// android: a title-provided Vulkan driver (custom driver loaded by the title); weak, null when not linked in.
++extern "C" PFN_vkGetInstanceProcAddr plume_custom_vk_loader() __attribute__((weak));
++
+ namespace plume {
+     // Backend constants.
+ 
+@@ -2308,6 +2311,21 @@ namespace plume {
+             presentId.swapchainCount = 1;
+             presentInfo.pNext = &presentId;
+         }
++
++        // android: VK_GOOGLE_display_timing, the earliest time this present may be shown.
++        VkPresentTimeGOOGLE presentTime = {};
++        VkPresentTimesInfoGOOGLE presentTimes = {};
++        if ((nextPresentTime != 0) && commandQueue->device->capabilities.displayTiming) {
++            presentTime.presentID = ++nextPresentTimeId;
++            presentTime.desiredPresentTime = nextPresentTime;
++            presentTimes.sType = VK_STRUCTURE_TYPE_PRESENT_TIMES_INFO_GOOGLE;
++            presentTimes.swapchainCount = 1;
++            presentTimes.pTimes = &presentTime;
++            presentTimes.pNext = presentInfo.pNext;
++            presentInfo.pNext = &presentTimes;
++        }
++
++        nextPresentTime = 0;
+         
+         VkResult res;
+         {
+@@ -2441,12 +2459,20 @@ namespace plume {
+         if (immediatePresentModeSupported && !vsyncEnabled) {
+             requiredPresentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+         }
++        // android: Adreno offers no IMMEDIATE; MAILBOX keeps vsync off from being held to whole refresh intervals.
++        else if (mailboxPresentModeSupported && !vsyncEnabled) {
++            requiredPresentMode = VK_PRESENT_MODE_MAILBOX_KHR;
++        }
+         // FIFO is guaranteed to be supported.
+         else {
+             requiredPresentMode = VK_PRESENT_MODE_FIFO_KHR;
+         }
+     }
+ 
++    void VulkanSwapChain::setNextPresentTime(uint64_t desiredPresentTimeNs) {
++        nextPresentTime = desiredPresentTimeNs;
++    }
++
+     bool VulkanSwapChain::isVsyncEnabled() const {
+         return (createdPresentMode == VK_PRESENT_MODE_FIFO_KHR) || (createdPresentMode == VK_PRESENT_MODE_MAILBOX_KHR);
+     }
+@@ -4171,6 +4197,33 @@ namespace plume {
+             return;
+         }
+ 
++        // android: a Vulkan 1.1 driver (Galaxy S22+ Adreno 730) has the 1.2 functions only under their KHR names;
++        // the core names volk took from the instance are trampolines into a null entry.
++        {
++            VkPhysicalDeviceProperties vk11Props = {};
++            vkGetPhysicalDeviceProperties(physicalDevice, &vk11Props);
++            if (vk11Props.apiVersion < VK_API_VERSION_1_2) {
++#define PLUME_VK11_ALIAS(name) \
++                if (auto fn = vkGetDeviceProcAddr(vk, #name "KHR")) name = reinterpret_cast<PFN_##name>(fn);
++                PLUME_VK11_ALIAS(vkGetBufferDeviceAddress)
++                PLUME_VK11_ALIAS(vkGetBufferOpaqueCaptureAddress)
++                PLUME_VK11_ALIAS(vkGetDeviceMemoryOpaqueCaptureAddress)
++                PLUME_VK11_ALIAS(vkWaitSemaphores)
++                PLUME_VK11_ALIAS(vkSignalSemaphore)
++                PLUME_VK11_ALIAS(vkGetSemaphoreCounterValue)
++                PLUME_VK11_ALIAS(vkCmdDrawIndirectCount)
++                PLUME_VK11_ALIAS(vkCmdDrawIndexedIndirectCount)
++                PLUME_VK11_ALIAS(vkCreateRenderPass2)
++                PLUME_VK11_ALIAS(vkCmdBeginRenderPass2)
++                PLUME_VK11_ALIAS(vkCmdNextSubpass2)
++                PLUME_VK11_ALIAS(vkCmdEndRenderPass2)
++#undef PLUME_VK11_ALIAS
++                if (auto fn = vkGetDeviceProcAddr(vk, "vkResetQueryPoolEXT")) vkResetQueryPool = reinterpret_cast<PFN_vkResetQueryPool>(fn);
++                fprintf(stderr, "Vulkan %u.%u device: 1.2 entry points taken from their extensions.\n",
++                        VK_API_VERSION_MAJOR(vk11Props.apiVersion), VK_API_VERSION_MINOR(vk11Props.apiVersion));
++            }
++        }
++
+         for (uint32_t i = 0; i < queueFamilyCount; i++) {
+             for (uint32_t j = 0; j < queueFamilies[i].queues.size(); j++) {
+                 vkGetDeviceQueue(vk, i, j, &queueFamilies[i].queues[j].vk);
+@@ -4577,7 +4630,12 @@ namespace plume {
+     // VulkanInterface
+ 
+     VulkanInterface::VulkanInterface() {
+-        VkResult res = volkInitialize();
++        VkResult res = VK_SUCCESS;
++        if (PFN_vkGetInstanceProcAddr custom = plume_custom_vk_loader ? plume_custom_vk_loader() : nullptr) {
++            volkInitializeCustom(custom);
++        } else {
++            res = volkInitialize();
++        }
+         if (res != VK_SUCCESS) {
+             fprintf(stderr, "volkInitialize failed with error code 0x%X.\n", res);
+             return;
+diff --git a/plume_vulkan.h b/plume_vulkan.h
+index aac6120..344ddb8 100644
+--- a/plume_vulkan.h
++++ b/plume_vulkan.h
+@@ -239,6 +239,8 @@ namespace plume {
+         VkCompositeAlphaFlagBitsKHR pickedAlphaFlag = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
+         std::vector<VulkanTexture> textures;
+         uint64_t currentPresentId = 0;
++        uint64_t nextPresentTime = 0; // android
++        uint32_t nextPresentTimeId = 0;
+         bool immediatePresentModeSupported = false;
+         bool mailboxPresentModeSupported = false;
+ 
+@@ -258,6 +260,7 @@ namespace plume {
+         RenderWindow getWindow() const override;
+         bool isEmpty() const override;
+         uint32_t getRefreshRate() const override;
++        void setNextPresentTime(uint64_t desiredPresentTimeNs) override;
+         void getWindowSize(uint32_t &dstWidth, uint32_t &dstHeight) const;
+         void releaseSwapChain();
+         void releaseImageViews();

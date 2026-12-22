@@ -71,10 +71,10 @@ XInputGetStateFn LoadXInput() {
 void EnsurePadLayer() {
   static std::once_flag once;
   std::call_once(once, [] {
-#if defined(__ANDROID__)
-    // android: there is one SDL, the SDK's, and its event loop drives the game's input. Disabling gamepad
-    // events or drivers here took every controller away from the game (no Start on the title screen). Only
-    // read the state that loop keeps current.
+#if defined(__ANDROID__) || defined(__APPLE__)
+    // android, macos: there is one SDL, the SDK's, and its event loop drives the game's input. Disabling gamepad
+    // events or drivers here took every controller away from the game (no Start on the title screen; on macos a
+    // DualSense was seen but no button reached the game). Only read the state that loop keeps current.
     g_layer_up = SDL_InitSubSystem(SDL_INIT_GAMEPAD);
     return;
 #endif
@@ -105,7 +105,7 @@ std::vector<PadInfo> ListPads() {
   std::vector<PadInfo> pads;
   if (!g_layer_up) return pads;
   // Picks up devices that came or went since the last call.
-#if !defined(__ANDROID__)  // android: the SDK's event loop updates them
+#if !defined(__ANDROID__) && !defined(__APPLE__)  // android, macos: the SDK's event loop updates them
   SDL_UpdateJoysticks();
 #endif
   int count = 0;
@@ -176,7 +176,7 @@ void MenuGamepad::Feed(ImGuiIO& io) {
   // Everything else SDL has a DirectInput mapping for. An Xbox pad mapped
   // here as well reads twice; the presses are merged, so that is harmless.
   if (g_layer_up) {
-#if !defined(__ANDROID__)  // android: the SDK's event loop updates them
+#if !defined(__ANDROID__) && !defined(__APPLE__)  // android, macos: the SDK's event loop updates them
     SDL_UpdateGamepads();
 #endif
     int count = 0;

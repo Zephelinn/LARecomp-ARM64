@@ -1,8 +1,9 @@
 # LARecomp on Android (arm64-v8a)
 
-Status: playable. Menus, free roam and races run on an AYN Odin 3 (Snapdragon 8 Elite, Adreno 830) at 30-40 fps
-while driving, with a controller. Known issues: red and green lines on car body edges facing the sun (also seen on
-PC), and no touch controls.
+Status: playable, including System Link between devices. With the Plume renderer (`mcla_gpu = true`) and a Turnip
+driver an AYN Odin 3 (Snapdragon 8 Elite, Adreno 830) runs at its 60 fps cap while driving; a Galaxy S22+ needs the
+Turnip driver to render at all (see Custom Vulkan drivers). Known issues: red and green lines on car body edges facing
+the sun (also seen on PC), and no touch controls.
 
 ## How it fits together
 
@@ -89,11 +90,62 @@ Overrides, one per line in `args.txt`: `MCLA_VK_DYNAMIC_RENDERING=1`, `MCLA_MSAA
 Thermals matter: the chip reached thermal status 3 within a minute of these tests; the Odin's fan/performance
 mode changes results.
 
+## Custom Vulkan drivers (Turnip)
+
+The Plume renderer (`mcla_gpu = true`) loads a driver package from `files/drivers/` when there is one: the driver
+`.so` and, if present, its `meta.json` (`"libraryName"`), as shipped by Turnip builds such as MrPurple's
+(`purple-turnip`, e.g. T30). The app copies the library into its private storage (dlopen refuses shared storage) and
+opens it through libadrenotools (`src/gpu/custom_driver_android.cpp`, hooks packed into the APK by `build-apk.sh`).
+Log line: `[gpu] driver package: <name> loaded through adrenotools`. `mcla_gpu_driver = "system"` uses the phone's
+own driver.
+
+| device | phone's driver | with Turnip T30 |
+| --- | --- | --- |
+| Galaxy S22+ (Adreno 730, Samsung driver 0615.98, Vulkan 1.1.128; the updatable "game driver" is the same) | every guest pipeline fails (`VK_ERROR_UNKNOWN`), black screen | Vulkan 1.4, renders |
+| AYN Odin 3 (Adreno 830) | renders, GPU 13-18 ms/frame driving | GPU 5.9 ms/frame, frame pacing median 12.4 ms (measured at night in the city) |
+
+Plume also takes the Vulkan 1.2 entry points from their KHR extensions on a 1.1 driver (patch to `thirdparty/plume`,
+`android/plume-larecomp-arm64.patch`).
+
+## System Link between devices
+
+SYSTEM LINK in the pause menu switches online on for the run (`pause_menu.cpp`, not saved). With
+`mcla_online_server` empty the device looks for a relay on the network (UDP broadcast to port 31002) and starts the
+embedded relay when none answers, so the first device to open SYSTEM LINK is the relay. Every player needs this
+build. Fixes in the SDK (`rexglue-sdk-0.10.0-android.patch`):
+
+| symptom | cause | fix |
+| --- | --- | --- |
+| "Unable to start System Link" offline | link status 0 while offline; a switch on waited for an update that only runs while the link is up | the switch is also taken while the link is down (`system_link.cpp`) |
+| every guest socket dropped right after `bind` | kernel handles (0xF8000000+) are negative to the guest, which treats them as failures | handles are given to the guest relative to the handle base (`xam_net.cpp`) |
+| non-blocking reads looked like broken sockets | errno was not mapped (always 0); `FIONBIO`/`FIONREAD` passed with Winsock numbers | errno -> WSA codes; both ioctls done with `fcntl`/`ioctl` (`xsocket.cpp`) |
+| a search reached nobody / answers went back to the searcher | the relay carried only one port and delivered to the same port number | relay port field = destination port (1001 for broadcasts), plus a 4-byte `{dst, src}` port prefix in the payload; own unicasts and broadcasts are delivered locally (`mcla_online.cpp`) |
+| host: "a networking problem occurred" | `XNetQosListen` failed; XGI 0xB0013 unimplemented | both succeed |
+| searcher dropped a found host | `XNetQosLookup` was a stub | answers every target as reached (`xam_net.cpp`) |
+| sessions without identity | session info left zero | host session gets a System Link XNKID, its address and a key (`xgi_app.cpp`) |
+
+The status pop-up asks the relay this device registered with (`ServerEndpoint`), not 127.0.0.1.
+`profile_name = "<name>"` sets the gamertag other players and the relay see. `mcla_net_trace = true` logs the
+guest's socket and network calls (`[net]`, `[netcall]`). Verified: two devices (Odin 3 and Galaxy S22+) on one WiFi
+find each other and race.
+
+## Weaker phones
+
+Settings that helped on the Galaxy S22+ (GPU-bound, thermally throttled; measured GPU clock 220-285 MHz of ~818 on a
+charger): `fps_limit = 30`, `perf_no_shadows = true`, `perf_no_impostors = true`, `lod_city_scale = 0.6`,
+`lod_traffic_scale = 0.35`, `global_max_draw_distance = 150`, `mcla_gpu_present_height = 720` (swap chain at 720
+lines, the display hardware scales; log `present size 1560x720`), `mcla_gpu_resolve_memory_encode_delay = 4`, smaller
+texture cache limits on 8 GB phones. The UI thread no longer spins (SDL3 has no blocking wait on Android: drain events,
+sleep 4 ms; it took a whole core).
+
+Android 16: folders and files adb creates inside `files/` are not readable by the app (`filesystem_error ...
+Permission denied`); `chmod 777` the folders and `666` the files after copying.
+
 ## Building
 
 Linux x86-64 host, NDK r30, Android SDK build-tools 35 and platform 35 (`android.jar`), JDK 17, the prebuilt
 linux-amd64 ReXGlue SDK 0.10.0 (for `rexglue codegen`) and your own `default.xex`. The scripts in `android/scripts/`
-work in one folder, `LARECOMP_ANDROID_ROOT` (default `/bo1/larecomp`):
+work in one folder, `LARECOMP_ANDROID_ROOT` (default `$HOME/larecomp-android`):
 
 | path | what |
 | --- | --- |

@@ -47,6 +47,13 @@ REXCVAR_DEFINE_INT32(
     "leave. The SDK presenter's present_fsr_max_upsampling_passes. Live.")
     .range(1, 4)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+// android: Snapdragon GSR1, cheaper on Adreno than FSR1's EASU + RCAS.
+REXCVAR_DEFINE_BOOL(
+    mcla_gpu_sgsr, false, "MCLA/GPU",
+    "Snapdragon Game Super Resolution 1 on the present: when the window's letterbox is larger "
+    "than the front buffer on both axes, one pass up to it (any ratio, edge sharpening built "
+    "in). Takes the place of FSR1 when both are on. Otherwise the bilinear present. Live.")
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 namespace mcla::gpu {
 
@@ -112,8 +119,14 @@ bool PresentPass::Initialize(Device& device, FrameRing& frames, BindlessHeap& he
   rcas_offscreen_pipeline_ =
       passes.CreatePipeline(*rcas_shader_, kIntermediateFormat, "fsr1 rcas (intermediate)");
   stretch_pipeline_ = passes.CreatePipeline(*stretch_shader_, target_format, "fsr1 stretch");
+  const HostShaderBlob sgsr = Sgsr1PixelShader();
+  sgsr_shader_ = passes.CreateShader(sgsr.data, sgsr.size, sgsr.name);
+  if (!sgsr_shader_) {
+    return false;
+  }
+  sgsr_pipeline_ = passes.CreatePipeline(*sgsr_shader_, target_format, "sgsr1");
   if (!ramp_pipeline_ || !easu_pipeline_ || !rcas_pipeline_ || !rcas_offscreen_pipeline_ ||
-      !stretch_pipeline_) {
+      !stretch_pipeline_ || !sgsr_pipeline_) {
     return false;
   }
   // The SDK presenter's output effects belong to that presenter, which this
@@ -133,6 +146,8 @@ void PresentPass::Shutdown() {
   for (HostImage& image : chain_) {
     image = HostImage{};
   }
+  sgsr_pipeline_.reset();
+  sgsr_shader_.reset();
   stretch_pipeline_.reset();
   rcas_offscreen_pipeline_.reset();
   rcas_pipeline_.reset();
@@ -248,6 +263,20 @@ void PresentPass::Prepare(plume::RenderCommandList* list, uint32_t slot, uint32_
   if (!have_front_ || !ramp_written_) {
     return;
   }
+  if (override_slot_ != kInvalidBindlessSlot) {
+    // android: frame generation's frame in place of the front buffer (framegen.h).
+    source_slot_ = override_slot_;
+    source_width_ = override_width_;
+    source_height_ = override_height_;
+    source_ready_ = true;
+    fit_ = FitOf(source_width_, source_height_, width, height);
+    if (REXCVAR_GET(mcla_gpu_sgsr)) {
+      PrepareSgsr(list, fit_);
+    } else if (REXCVAR_GET(mcla_gpu_fsr)) {
+      PrepareFsr(list, fit_);
+    }
+    return;
+  }
   const TextureFetch fetch = ReadTextureFetch(front_dwords_);
   if (!fetch.is_texture) {
     if (!reported_unreadable_) {
@@ -275,11 +304,13 @@ void PresentPass::Prepare(plume::RenderCommandList* list, uint32_t slot, uint32_
   source_height_ = fetch.key.height * bound.scale;
   source_ready_ = true;
   fit_ = FitOf(source_width_, source_height_, width, height);
-  if (REXCVAR_GET(mcla_gpu_fsr)) {
+  if (REXCVAR_GET(mcla_gpu_sgsr)) {
+    PrepareSgsr(list, fit_);
+  } else if (REXCVAR_GET(mcla_gpu_fsr)) {
     PrepareFsr(list, fit_);
   } else if (!reported_route_.empty()) {
     reported_route_.clear();
-    REXLOG_INFO("[gpu] present: FSR1 off (mcla_gpu_fsr); bilinear present");
+    REXLOG_INFO("[gpu] present: FSR1 and SGSR1 off (mcla_gpu_fsr, mcla_gpu_sgsr); bilinear present");
   }
 }
 
@@ -294,7 +325,28 @@ void PresentPass::Draw(plume::RenderCommandList* list, uint32_t width, uint32_t 
   if (fit_.w == 0 || fit_.h == 0) {
     return;
   }
-  if (route_ == Route::kFsrStretch) {
+  if (route_ == Route::kSgsr) {
+    // SGSR1 from the gamma-applied front buffer into the letterbox.
+    pass_timing_->Mark(list, "sgsr1");
+    const plume::RenderViewport viewport{float(fit_.x), float(fit_.y), float(fit_.w),
+                                         float(fit_.h)};
+    list->setViewports(&viewport, 1);
+    const plume::RenderRect scissor(int32_t(fit_.x), int32_t(fit_.y), int32_t(fit_.x + fit_.w),
+                                    int32_t(fit_.y + fit_.h));
+    list->setScissors(&scissor, 1);
+    passes_->Bind(list);
+    list->setPipeline(sgsr_pipeline_.get());
+    SgsrPush push{};
+    push.source = image.slot;
+    push.origin_x = float(fit_.x);
+    push.origin_y = float(fit_.y);
+    push.output_size_inv_x = 1.0f / float(fit_.w);
+    push.output_size_inv_y = 1.0f / float(fit_.h);
+    push.input_width = float(image.width);
+    push.input_height = float(image.height);
+    list->setGraphicsPushConstants(0, &push, 0, sizeof(push));
+    list->drawInstanced(3, 1, 0, 0);
+  } else if (route_ == Route::kFsrStretch) {
     RecordFitted(list, stretch_pipeline_.get(), image.slot, image.width, image.height, fit_);
   } else {
     // RCAS 1:1 from the last EASU pass into the letterbox.
@@ -465,6 +517,43 @@ void PresentPass::PrepareFsr(plume::RenderCommandList* list, const Fit& fit) {
   ++stats_.fsr;
 }
 
+// android: Snapdragon GSR1 -- the table 1:1 into chain_[0] as for FSR1, then one pass at Draw.
+void PresentPass::PrepareSgsr(plume::RenderCommandList* list, const Fit& fit) {
+  if (fit.w <= source_width_ || fit.h <= source_height_) {
+    const std::string route = std::format("bilinear {}x{} -> {}x{}", source_width_,
+                                          source_height_, fit.w, fit.h);
+    if (route != reported_route_) {
+      reported_route_ = route;
+      REXLOG_INFO("[gpu] present: SGSR1 on, not used: the letterbox {}x{} is not larger than the "
+                  "front buffer {}x{} on both axes; bilinear present",
+                  fit.w, fit.h, source_width_, source_height_);
+    }
+    return;
+  }
+  if (!EnsureIntermediate(0, source_width_, source_height_)) {
+    ++stats_.fsr_failed;
+    return;
+  }
+  const std::string route = std::format("sgsr1 {}x{} -> {}x{}", source_width_, source_height_,
+                                        fit.w, fit.h);
+  if (route != reported_route_) {
+    reported_route_ = route;
+    REXLOG_INFO("[gpu] present: {}", route);
+  }
+  pass_timing_->Mark(list, "sgsr1 gamma table");
+  Push push{};
+  push.source = source_slot_;
+  push.ramp = ramp_slot_;
+  push.source_width = source_width_;
+  push.source_height = source_height_;
+  push.scale_x = 1.0f;
+  push.scale_y = 1.0f;
+  passes_->DrawInto(list, chain_[0], ramp_pipeline_.get(), &push, sizeof(push));
+  final_ = 0;
+  route_ = Route::kSgsr;
+  ++stats_.sgsr;
+}
+
 bool PresentPass::EnsureIntermediate(uint32_t index, uint32_t width, uint32_t height) {
   return passes_->EnsureImage(chain_[index], width, height, kIntermediateFormat,
                               "fsr1 intermediate");
@@ -473,9 +562,9 @@ bool PresentPass::EnsureIntermediate(uint32_t index, uint32_t width, uint32_t he
 std::string PresentPass::TakeSummary() {
   std::string text = std::format(
       "present: {} guest presents, {} drawn, front buffer from memory {} (not a resolve "
-      "product), gamma table written {}, FSR1 {} ({} stretched, {} failed)",
+      "product), gamma table written {}, FSR1 {} ({} stretched, {} failed), SGSR1 {}",
       stats_.guest_presents, stats_.drawn, stats_.from_memory, stats_.ramp_writes, stats_.fsr,
-      stats_.fsr_stretched, stats_.fsr_failed);
+      stats_.fsr_stretched, stats_.fsr_failed, stats_.sgsr);
   stats_ = Stats{};
   return text;
 }

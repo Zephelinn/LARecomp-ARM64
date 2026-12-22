@@ -25,13 +25,18 @@
 
 #include <plume_render_interface.h>
 
-#if !defined(LARECOMP_GPU_HAS_D3D12) && !defined(LARECOMP_GPU_HAS_VULKAN)
+#if !defined(LARECOMP_GPU_HAS_D3D12) && !defined(LARECOMP_GPU_HAS_VULKAN) && \
+    !defined(LARECOMP_GPU_HAS_METAL)
 #error "no backend: CMake LARECOMP_GPU_BACKENDS defines LARECOMP_GPU_HAS_D3D12 and/or _VULKAN"
 #endif
 
 namespace mcla::gpu {
 
-enum class Backend : uint8_t { kD3D12, kVulkan };
+// macos: kMetal is Plume's Metal backend (LARECOMP_GPU_HAS_METAL, Apple builds
+// only), picked by mcla_gpu_backend; it runs the Vulkan SPIR-V translated to
+// MSL (shader_msl.h). The values are stored in the pipeline cache headers:
+// never renumber.
+enum class Backend : uint8_t { kD3D12, kVulkan, kMetal };
 
 // Whether this build carries `backend`.
 constexpr bool BackendCompiled(Backend backend) {
@@ -45,7 +50,23 @@ constexpr bool BackendCompiled(Backend backend) {
     return true;
   }
 #endif
+#if defined(LARECOMP_GPU_HAS_METAL)
+  if (backend == Backend::kMetal) {
+    return true;
+  }
+#endif
   return false;
+}
+
+// The backend tried when `backend` cannot start, and the one whose pipeline
+// cache file also precaches this one's: D3D12 <-> Vulkan; macos: Metal <->
+// Vulkan.
+constexpr Backend OtherBackend(Backend backend) {
+#if defined(LARECOMP_GPU_HAS_METAL)
+  return backend == Backend::kVulkan ? Backend::kMetal : Backend::kVulkan;
+#else
+  return backend == Backend::kD3D12 ? Backend::kVulkan : Backend::kD3D12;
+#endif
 }
 
 // What graphics_backend = "auto" runs: D3D12 where the build has it.
@@ -66,7 +87,7 @@ inline Backend ActiveBackend() {
 // Device::Initialize only, before the interface exists, with a compiled backend.
 void SelectBackend(Backend backend);
 
-// "D3D12" / "Vulkan".
+// "D3D12" / "Vulkan" / "Metal".
 const char* BackendName(Backend backend);
 inline const char* BackendName() {
   return BackendName(ActiveBackend());
@@ -77,7 +98,8 @@ inline const char* BackendName() {
 bool ParseBackend(std::string_view text, Backend& out);
 
 // The format of the active backend's shader blobs: DXIL on D3D12, SPIR-V on
-// Vulkan.
+// Vulkan. macos: SPIR-V on Metal too -- Device::CreateShader translates it to
+// MSL (shader_msl.h) -- so the pack and the host shaders are the Vulkan ones.
 inline plume::RenderShaderFormat HostShaderFormat() {
   return ActiveBackend() == Backend::kD3D12 ? plume::RenderShaderFormat::DXIL
                                             : plume::RenderShaderFormat::SPIRV;
@@ -86,8 +108,10 @@ inline plume::RenderShaderFormat HostShaderFormat() {
 // Plume's Vulkan swap chain creates its VkSwapchainKHR in resize(), so a fresh
 // one is empty until resized; the D3D12 one creates it in the constructor.
 // (plume_vulkan.cpp VulkanSwapChain, reblue gpu/device.cpp CreateHostDevice.)
+// macos: Plume's Metal swap chain sizes its layer in the constructor and
+// resize() only re-reads the window, so asking for it there is harmless.
 inline bool SwapChainNeedsInitialResize() {
-  return ActiveBackend() == Backend::kVulkan;
+  return ActiveBackend() == Backend::kVulkan || ActiveBackend() == Backend::kMetal;
 }
 
 // Everything below acts on the active backend.

@@ -12,6 +12,14 @@
 
 namespace mcla::gpu {
 
+#if defined(__ANDROID__) || defined(__APPLE__) || !defined(LARECOMP_SDK_RENDERDOC_CAPTURE)
+// android, macos: no RenderDoc in-app API there. Stock ReXGlue SDK 0.10.0 (the one this fork builds against, on
+// Windows too) has none of the calls below either: capture is off unless the SDK provides them.
+void FrameCapture::Initialize() {}
+void FrameCapture::Shutdown() {}
+void FrameCapture::OnPresented() { ++presents_; }
+#else
+
 void FrameCapture::Initialize() {
   api_ = rex::ui::RenderDocAPI::Get();
   if (api_) {
@@ -60,5 +68,7 @@ void FrameCapture::OnPresented() {
   REXLOG_INFO("[gpu] RenderDoc capture {} started at present {} ({})", captures_, presents_,
               key_request ? "F11" : kTriggerFile);
 }
+
+#endif  // capture off
 
 }  // namespace mcla::gpu

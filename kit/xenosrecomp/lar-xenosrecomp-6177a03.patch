@@ -1,0 +1,516 @@
+diff --git a/XenosRecomp/CMakeLists.txt b/XenosRecomp/CMakeLists.txt
+index e505a5e..ba61e8f 100644
+--- a/XenosRecomp/CMakeLists.txt
++++ b/XenosRecomp/CMakeLists.txt
+@@ -16,6 +16,7 @@ add_executable(XenosRecomp
+     shader_code.h
+     shader_recompiler.cpp
+     shader_recompiler.h
++    shader_identity.cpp
+     "${SMOLV_SOURCE_DIR}/smolv.cpp")
+ 
+ target_link_libraries(XenosRecomp PRIVATE
+diff --git a/XenosRecomp/main.cpp b/XenosRecomp/main.cpp
+index 5312c11..e9e3e15 100644
+--- a/XenosRecomp/main.cpp
++++ b/XenosRecomp/main.cpp
+@@ -1,6 +1,10 @@
+ #include "shader.h"
+ #include "shader_recompiler.h"
+ #include "dxc_compiler.h"
++#include "shader_identity.h"
++
++// larecomp-arm64: --pack <file> writes the shader pack (v8) LARecomp's Plume renderer reads, SPIR-V only.
++static const char* g_packPath = nullptr;
+ 
+ static std::unique_ptr<uint8_t[]> readAllBytes(const char* filePath, size_t& fileSize)
+ {
+@@ -150,8 +154,97 @@ struct HlslShader
+     std::string dxilError;
+     std::string spirvError;
+     std::string outputPath;
++    uint32_t textureFetchMask = 0;
++    std::vector<uint8_t> spirvBlob[2]; // per spec variant, kept for --pack
+ };
+ 
++
++// The pack LARecomp's src/gpu/shaders.cpp validates: "MSPK", version 8, entry count, formats (bit 1 = SPIR-V),
++// 32-byte header; 88-byte entries sorted by key; then vertex element words and blobs. Keys are the runtime shader
++// identity (FNV-1a 64 of the vfetch-normalized microcode, src/native_gfx/shader_identity.cpp, compiled in here).
++static bool writeShaderPack(const char* path, std::vector<HlslShader>& shaders)
++{
++    struct Item { uint64_t key; HlslShader* shader; };
++    std::vector<Item> items;
++    for (auto& shader : shaders)
++    {
++        if (!shader.spirvOk || shader.spirvBlob[0].empty() || (shader.specConstantsMask != 0 && shader.spirvBlob[1].empty()))
++            continue;
++        auto container = reinterpret_cast<const ShaderContainer*>(shader.data);
++        auto header = reinterpret_cast<const Shader*>(shader.data + container->shaderOffset);
++        const uint8_t* ucode = shader.data + container->virtualSize + header->physicalOffset;
++        std::vector<uint8_t> copy(ucode, ucode + header->size);
++        mcla::native_gfx::NormalizeVertexFetches(copy.data(), copy.size());
++        items.push_back({ mcla::native_gfx::Fnv1a64(copy.data(), copy.size()), &shader });
++    }
++    std::stable_sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.key < b.key; });
++    size_t duplicates = 0;
++    std::vector<Item> unique;
++    for (auto& item : items)
++    {
++        if (!unique.empty() && unique.back().key == item.key) { ++duplicates; continue; }
++        unique.push_back(item);
++    }
++
++    std::vector<uint8_t> out(32 + unique.size() * 88, 0);
++    auto put32 = [&](size_t at, uint32_t v) { memcpy(out.data() + at, &v, 4); };
++    auto put64 = [&](size_t at, uint64_t v) { memcpy(out.data() + at, &v, 8); };
++    auto align = [&]() { out.resize((out.size() + 15) & ~size_t(15), 0); };
++    memcpy(out.data(), "MSPK", 4);
++    put32(4, 8);
++    put32(8, uint32_t(unique.size()));
++    put32(12, 1u << 1);
++
++    for (size_t i = 0; i < unique.size(); i++)
++    {
++        HlslShader& shader = *unique[i].shader;
++        auto container = reinterpret_cast<const ShaderContainer*>(shader.data);
++        auto header = reinterpret_cast<const Shader*>(shader.data + container->shaderOffset);
++        const uint8_t* ucode = shader.data + container->virtualSize + header->physicalOffset;
++        const size_t e = 32 + i * 88;
++        put64(e, unique[i].key);
++        out[e + 8] = shader.isPixelShader ? 'p' : 'v';
++        out[e + 9] = uint8_t(shader.specConstantsMask);
++        uint32_t flags = mcla::native_gfx::ProbeComputedVertexFetchIndex(ucode, header->size) ? 1u : 0u;
++        if (shader.isPixelShader)
++        {
++            flags |= (uint32_t(reinterpret_cast<const PixelShader*>(header)->outputs) & 0x1Fu) << 8;
++        }
++        else
++        {
++            auto vs = reinterpret_cast<const VertexShader*>(header);
++            const uint32_t count = vs->vertexElementCount;
++            align();
++            const size_t at = out.size();
++            out.resize(at + count * 4);
++            for (uint32_t k = 0; k < count; k++)
++                put32(at + k * 4, vs->vertexElementsAndInterpolators[vs->field18 + k]);
++            out[e + 10] = uint8_t(count);
++            out[e + 11] = uint8_t(count >> 8);
++            put32(e + 12, uint32_t(at));
++        }
++        put32(e + 16, flags);
++        put32(e + 20, shader.textureFetchMask);
++        for (uint32_t variant = 0; variant < 2; variant++)
++        {
++            auto& blob = shader.spirvBlob[variant];
++            if (blob.empty())
++                continue;
++            align();
++            const size_t at = out.size();
++            out.insert(out.end(), blob.begin(), blob.end());
++            const size_t slot = e + 56 + variant * 16;
++            put32(slot, uint32_t(at));
++            put32(slot + 4, uint32_t(blob.size()));
++            put64(slot + 8, mcla::native_gfx::Fnv1a64(blob.data(), blob.size()));
++        }
++    }
++    writeAllBytes(path, out.data(), out.size());
++    fmt::println("Pack                : {} ({} shaders, {} same-microcode duplicates dropped, {} bytes)",
++        path, unique.size(), duplicates, out.size());
++    return true;
++}
++
+ // Emits one .hlsl per unique shader container found under the input directory and
+ // validates each one through DXC for both DXIL and SPIR-V. Failures are recorded
+ // per shader instead of aborting, so a single bad shader cannot hide the state of
+@@ -257,6 +350,7 @@ static int recompileDirectoryToHlsl(const char* input, const char* output, const
+             shader.isPixelShader = recompiler.isPixelShader;
+             shader.controlFlowForm = recompiler.controlFlowForm;
+             shader.recompiled = !shader.hlsl.empty();
++            shader.textureFetchMask = recompiler.textureFetchMask;
+ 
+             writeAllBytes(shader.outputPath.c_str(), shader.hlsl.data(), shader.hlsl.size());
+ 
+@@ -297,7 +391,14 @@ static int recompileDirectoryToHlsl(const char* input, const char* output, const
+                 IDxcBlob* spirv = dxcCompiler.compile(shader.hlsl, shader.isPixelShader,
+                     false, true, &error, specConstants);
+                 if (spirv != nullptr)
++                {
++                    if (g_packPath != nullptr)
++                    {
++                        auto bytes = static_cast<const uint8_t*>(spirv->GetBufferPointer());
++                        shader.spirvBlob[variant].assign(bytes, bytes + spirv->GetBufferSize());
++                    }
+                     spirv->Release();
++                }
+                 else if (shader.spirvOk)
+                 {
+                     shader.spirvOk = false;
+@@ -384,6 +485,8 @@ static int recompileDirectoryToHlsl(const char* input, const char* output, const
+     for (auto& name : pcMachineShaders)
+         fmt::println("  pc machine        : {}", name);
+     fmt::println("Report              : {}", reportPath);
++    if (g_packPath != nullptr)
++        writeShaderPack(g_packPath, shaders);
+     fmt::println("Errors              : {}", errorsPath);
+ 
+     return (dxilFailures == 0 && spirvFailures == 0) ? 0 : 2;
+@@ -398,6 +501,8 @@ int main(int argc, char** argv)
+     {
+         if (strcmp(argv[i], "--hlsl") == 0)
+             hlslMode = true;
++        else if (strcmp(argv[i], "--pack") == 0 && i + 1 < argc)
++            g_packPath = argv[++i];
+         else
+             positional.push_back(argv[i]);
+     }
+diff --git a/XenosRecomp/shader_identity.cpp b/XenosRecomp/shader_identity.cpp
+new file mode 100644
+index 0000000..35970a2
+--- /dev/null
++++ b/XenosRecomp/shader_identity.cpp
+@@ -0,0 +1,233 @@
++#ifndef REXGLUE_HAS_XEO3_TARGET
++// MCLA Native Graphics Runtime — shader identity.
++// C++ port of the offline-validated normalization (ucode_normalize.py from
++// the Milestone 0 research). The two implementations must stay byte-exact:
++// the offline shader database is generated with the Python side, the runtime
++// looks up with this one.
++
++#include "shader_identity.h"
++
++#include <cstring>
++#include <vector>
++
++namespace mcla::native_gfx {
++
++uint64_t Fnv1a64(const uint8_t* data, size_t size) {
++  // Hex on purpose: the decimal form of the offset basis once shipped with a
++  // dropped digit and silently produced a self-consistent but wrong hash.
++  uint64_t h = 0xCBF29CE484222325ull;
++  for (size_t i = 0; i < size; ++i) {
++    h ^= data[i];
++    h *= 0x100000001B3ull;
++  }
++  return h;
++}
++
++namespace {
++
++inline uint32_t LoadBe32(const uint8_t* p) {
++  return uint32_t(p[0]) << 24 | uint32_t(p[1]) << 16 | uint32_t(p[2]) << 8 | uint32_t(p[3]);
++}
++
++inline void StoreBe32(uint8_t* p, uint32_t v) {
++  p[0] = uint8_t(v >> 24);
++  p[1] = uint8_t(v >> 16);
++  p[2] = uint8_t(v >> 8);
++  p[3] = uint8_t(v);
++}
++
++// Control-flow opcodes that execute an instruction block (kExec.. families).
++// Everything else (jmp/call/alloc/nop) carries no fetch instructions.
++inline bool IsExecOpcode(uint32_t op) {
++  return (op >= 1 && op <= 7) || op == 13 || op == 14;
++}
++
++struct ExecRef {
++  uint32_t address;   // in instruction units (3 dwords each)
++  uint32_t count;     // instructions in the block
++  uint32_t sequence;  // 2 bits per instruction, bit0 = fetch
++};
++
++// Walk the CF section (two 48-bit instructions per 3 dwords), collecting exec
++// blocks and shrinking the CF limit to the first instruction block, exactly
++// like the offline generator. `limit` shrinking inside the loop condition is
++// part of that behaviour, not an accident -- keep it.
++void CollectExecBlocks(const uint8_t* ucode, size_t n, std::vector<ExecRef>& execs) {
++  size_t limit = n;
++  for (size_t i = 0; i + 2 < limit; i += 3) {
++    const uint32_t d0 = LoadBe32(ucode + 4 * i);
++    const uint32_t d1 = LoadBe32(ucode + 4 * (i + 1));
++    const uint32_t d2 = LoadBe32(ucode + 4 * (i + 2));
++    const uint32_t w0[2] = {d0, (d1 >> 16) | (d2 << 16)};
++    const uint32_t w1[2] = {d1 & 0xFFFFu, d2 >> 16};
++    for (int k = 0; k < 2; ++k) {
++      const uint32_t op = (w1[k] >> 12) & 0xF;
++      if (IsExecOpcode(op)) {
++        const uint32_t addr = w0[k] & 0xFFFu;
++        const uint32_t cnt = (w0[k] >> 12) & 0x7u;
++        const uint32_t seq = (w0[k] >> 16) & 0xFFFu;
++        if (addr != 0 && size_t(addr) * 3 < limit) {
++          limit = size_t(addr) * 3;
++        }
++        if (addr != 0) {
++          execs.push_back(ExecRef{addr, cnt, seq});
++        }
++      }
++    }
++  }
++}
++
++// True if any vertex fetch reads its index from a register component other
++// than r0.x. Word 0 of a fetch instruction is
++//   opcode:5 | srcRegister:6 | srcRegisterAm:1 | dstRegister:6 |
++//   dstRegisterAam:1 | mustBeOne:1 | constIndex:5 | constIndexSelect:2 |
++//   prefetchCount:3 | srcSwizzle:2
++// (XenosRecomp shader_code.h, struct VertexFetchInstruction). Runs on the
++// ORIGINAL bytes: NormalizeVertexFetches keeps only the opcode, so a
++// normalized copy has no source register left to read.
++bool ProbeComputedFetchIndex(const uint8_t* ucode, size_t size) {
++  const size_t n = size / 4;
++  if (n < 3) {
++    return false;
++  }
++  std::vector<ExecRef> execs;
++  CollectExecBlocks(ucode, n, execs);
++  for (const ExecRef& e : execs) {
++    const uint32_t cap = e.count < 6 ? e.count : 6;
++    for (uint32_t k = 0; k < cap; ++k) {
++      if (((e.sequence >> (2 * k)) & 1u) == 0) {
++        continue;  // ALU instruction
++      }
++      const size_t base = (size_t(e.address) + k) * 3;
++      if (base + 2 >= n) {
++        continue;
++      }
++      const uint32_t f0 = LoadBe32(ucode + 4 * base);
++      if ((f0 & 0x1Fu) != 0) {
++        continue;  // texture fetch (kVertexFetch == 0)
++      }
++      if (((f0 >> 5) & 0x3Fu) != 0 || ((f0 >> 30) & 0x3u) != 0) {
++        return true;
++      }
++    }
++  }
++  return false;
++}
++
++}  // namespace
++
++size_t NormalizeVertexFetches(uint8_t* ucode, size_t size) {
++  const size_t n = size / 4;
++  if (n < 3) {
++    return 0;
++  }
++  std::vector<ExecRef> execs;
++  CollectExecBlocks(ucode, n, execs);
++
++  // Pass 2: zero the payload of every vertex fetch. The sequence field only
++  // covers 6 instructions (12 bits); larger blocks continue into the next CF
++  // instruction, which the offline side also caps at 6 — keep parity.
++  size_t normalized = 0;
++  for (const ExecRef& e : execs) {
++    const uint32_t cap = e.count < 6 ? e.count : 6;
++    for (uint32_t k = 0; k < cap; ++k) {
++      if (((e.sequence >> (2 * k)) & 1u) == 0) {
++        continue;  // ALU instruction
++      }
++      const size_t base = (size_t(e.address) + k) * 3;
++      if (base + 2 >= n) {
++        continue;
++      }
++      const uint32_t f0 = LoadBe32(ucode + 4 * base);
++      if ((f0 & 0x1Fu) != 0) {
++        continue;  // texture fetch (kVertexFetch == 0), leave intact
++      }
++      StoreBe32(ucode + 4 * base, f0 & 0x1Fu);
++      StoreBe32(ucode + 4 * (base + 1), 0);
++      StoreBe32(ucode + 4 * (base + 2), 0);
++      ++normalized;
++    }
++  }
++  return normalized;
++}
++
++namespace {
++
++// Memo for ShaderIdentity. The identity is a pure function of the microcode,
++// the microcode of a bound shader does not change between draws, and a frame
++// binds ~165 distinct shaders across ~4300 draws -- so without this every draw
++// paid for a heap copy of the ucode, a std::vector of exec blocks, a control
++// flow walk and a byte-at-a-time FNV over ~2 KB, twice (vertex and pixel).
++//
++// Direct-mapped so a lookup is one comparison and nothing allocates. The tag
++// carries the address and size AND the first and last dword of the microcode:
++// the guest can reuse an address when it reloads a shader, and a stale identity
++// there would silently fetch the wrong bytecode out of the pack.
++struct IdentityEntry {
++  const uint8_t* ucode = nullptr;
++  size_t size = 0;
++  uint32_t first = 0;
++  uint32_t last = 0;
++  uint64_t identity = 0;
++  // Whether any vfetch reads its index from something other than r0.x. Cached
++  // beside the identity because both are pure functions of the same bytes and
++  // every draw asks for both.
++  bool computed_fetch_index = false;
++  bool valid = false;
++};
++
++constexpr size_t kIdentityCacheSize = 1024;  // power of two
++IdentityEntry g_identity_cache[kIdentityCacheSize];
++
++}  // namespace
++
++namespace {
++
++bool UsableUcode(const uint8_t* ucode, size_t size) {
++  return ucode != nullptr && size != 0 && size <= kMaxUcodeBytes;
++}
++
++const IdentityEntry& Resolve(const uint8_t* ucode, size_t size) {
++  const uint32_t first = size >= 4 ? LoadBe32(ucode) : 0;
++  const uint32_t last = size >= 8 ? LoadBe32(ucode + size - 4) : 0;
++  const uint64_t mix = (uint64_t(reinterpret_cast<uintptr_t>(ucode)) >> 4) ^ (uint64_t(size) << 20)
++                       ^ (uint64_t(first) << 7) ^ uint64_t(last);
++  IdentityEntry& slot = g_identity_cache[size_t(mix) & (kIdentityCacheSize - 1)];
++  if (slot.valid && slot.ucode == ucode && slot.size == size && slot.first == first &&
++      slot.last == last) {
++    return slot;
++  }
++  std::vector<uint8_t> copy(ucode, ucode + size);
++  NormalizeVertexFetches(copy.data(), copy.size());
++  const uint64_t identity = Fnv1a64(copy.data(), copy.size());
++  slot = IdentityEntry{ucode, size, first, last, identity, ProbeComputedFetchIndex(ucode, size),
++                       true};
++  return slot;
++}
++
++}  // namespace
++
++uint64_t ShaderIdentity(const uint8_t* ucode, size_t size) {
++  if (!UsableUcode(ucode, size)) {
++    return 0;
++  }
++  return Resolve(ucode, size).identity;
++}
++
++bool HasComputedVertexFetchIndex(const uint8_t* ucode, size_t size) {
++  if (!UsableUcode(ucode, size)) {
++    return false;
++  }
++  return Resolve(ucode, size).computed_fetch_index;
++}
++
++bool ProbeComputedVertexFetchIndex(const uint8_t* ucode, size_t size) {
++  if (!UsableUcode(ucode, size)) {
++    return false;
++  }
++  return ProbeComputedFetchIndex(ucode, size);
++}
++
++}  // namespace mcla::native_gfx
++
++#endif // REXGLUE_HAS_XEO3_TARGET
+diff --git a/XenosRecomp/shader_identity.h b/XenosRecomp/shader_identity.h
+new file mode 100644
+index 0000000..acd85ce
+--- /dev/null
++++ b/XenosRecomp/shader_identity.h
+@@ -0,0 +1,80 @@
++#pragma once
++// ===========================================================================
++// MCLA Native Graphics Runtime — shader identity
++// ===========================================================================
++// The Xbox 360 D3D runtime rewrites vertex-fetch instructions inside the
++// shader microcode when a vertex declaration is bound (stride / offset /
++// format / dst_swiz / mini-fetch all come from the declaration and ship
++// zeroed in the RPF/XEX containers). The microcode the GPU executes is
++// therefore NOT the microcode on disk, and a raw hash of runtime microcode
++// never matches the offline shader database (measured: 0% hit rate).
++//
++// Identity key: FNV-1a 64 over the microcode with every kVertexFetch
++// instruction normalized (payload zeroed, opcode kept). Validated offline on
++// all 2056 shipped containers (1937 RPF + 119 XEX): 2056 distinct keys, zero
++// collisions, and 447/447 runtime-captured blobs resolve (100.000% of draws).
++//
++// Everything here is pure and dependency-free on purpose: it must be
++// testable against the offline table without booting the game.
++//
++// Microcode layout notes (see rex/graphics/format/ucode.h):
++//  - dwords are big-endian in guest memory; `ucode` params here take the raw
++//    guest byte stream and byte-swap internally.
++//  - control flow: two 48-bit instructions per 3 dwords, at the start of the
++//    blob; the CF section ends at the lowest exec.address * 3.
++//  - exec.sequence has 2 bits per instruction; bit 0 set = fetch (not ALU).
++//  - a fetch instruction is 3 dwords; word0 low 5 bits = FetchOpcode,
++//    kVertexFetch == 0.
++// ===========================================================================
++
++#include <cstddef>
++#include <cstdint>
++
++namespace mcla::native_gfx {
++
++// FNV-1a 64 over raw bytes. Matches the offline table generator exactly.
++uint64_t Fnv1a64(const uint8_t* data, size_t size);
++
++// Zeroes the payload of every vertex-fetch instruction in `ucode` (raw
++// big-endian guest bytes, modified in place). Returns the number of vfetch
++// instructions normalized. Safe on truncated/garbage input: anything that
++// does not decode as expected is left untouched.
++size_t NormalizeVertexFetches(uint8_t* ucode, size_t size);
++
++// True when any vertex-fetch instruction in `ucode` takes its index from a
++// register component other than r0.x -- the component the hardware preloads
++// with the vertex index (rexglue's own translator does it at
++// DxbcShaderTranslator::StartVertexShader_LoadVertexIndex, which writes the
++// index to GPR 0.x and zeroes every other register). Such a shader computes
++// its own fetch index, so the attribute the input assembler hands it at index
++// i is NOT the one the hardware would have fetched.
++//
++// Measured over all 1279 shipped vertex shaders: 4 do this
++// (xPropFoliageImpostor x3 and xrain_system__ParticleRenderVS), every one
++// multiplying the index by 0.25 -- four corners folded onto one source vertex.
++// Every other vfetch in the game reads r0.x straight.
++//
++// Safe on the RUNTIME microcode, not just the shipped copy: the D3D vfetch
++// patcher (sub_82423A38) rebuilds word 0 as `(slot bits & 0x7F00000) | (old &
++// 0xC00FFFFF)`, and that mask preserves both srcRegister (bits 5-10) and
++// srcSwizzle (bits 30-31). Only constIndex/constIndexSelect are rewritten.
++bool HasComputedVertexFetchIndex(const uint8_t* ucode, size_t size);
++
++// The same test without the identity memo below: a pure function of the bytes,
++// for callers that keep an exact cache of their own (src/gpu/guest_capture.cpp).
++// `ucode` must be the raw bytes, not a normalized copy (normalizing clears the
++// source register this reads). Same answer as HasComputedVertexFetchIndex for
++// the same bytes.
++bool ProbeComputedVertexFetchIndex(const uint8_t* ucode, size_t size);
++
++// The runtime shader identity: copy, normalize, hash. `ucode` is the raw
++// big-endian microcode as read from guest memory (D3D shader object).
++// Returns 0 for degenerate input (null/empty/oversized).
++uint64_t ShaderIdentity(const uint8_t* ucode, size_t size);
++
++// Upper bound accepted by ShaderIdentity. The largest shipped microcode is
++// ~2 KB; 64 KB leaves two orders of magnitude of slack while still rejecting
++// a corrupted size field before it can hash garbage.
++inline constexpr size_t kMaxUcodeBytes = 64u * 1024u;
++
++}  // namespace mcla::native_gfx
+diff --git a/XenosRecomp/shader_recompiler.cpp b/XenosRecomp/shader_recompiler.cpp
+index 2da93c4..0408ad6 100644
+--- a/XenosRecomp/shader_recompiler.cpp
++++ b/XenosRecomp/shader_recompiler.cpp
+@@ -266,6 +266,8 @@ void ShaderRecompiler::recompile(const VertexFetchInstruction& instr, uint32_t a
+ 
+ void ShaderRecompiler::recompile(const TextureFetchInstruction& instr, bool bicubic)
+ {
++    textureFetchMask |= 1u << instr.constIndex;
++
+     switch (instr.opcode)
+     {
+     case FetchOpcode::TextureFetch:
+diff --git a/XenosRecomp/shader_recompiler.h b/XenosRecomp/shader_recompiler.h
+index f196338..6a38a58 100644
+--- a/XenosRecomp/shader_recompiler.h
++++ b/XenosRecomp/shader_recompiler.h
+@@ -41,6 +41,7 @@ struct ShaderRecompiler : StringBuffer
+     std::unordered_map<uint32_t, const char*> boolConstants;
+     std::unordered_map<uint32_t, const char*> samplers;
+     uint32_t specConstantsMask = 0;
++    uint32_t textureFetchMask = 0; // larecomp-arm64 pack: bit i = a texture instruction reads fetch constant i
+     ControlFlowForm controlFlowForm = ControlFlowForm::Flat;
+ 
+     // Set by a pre-pass over the control flow when the shader actually issues

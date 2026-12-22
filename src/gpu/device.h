@@ -25,11 +25,19 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string>
 
 #include <plume_render_interface.h>
 
 #include "backend.h"
+#if defined(LARECOMP_GPU_HAS_METAL)
+#include <map>
+#include <unordered_map>
+#include <utility>
+
+#include "shader_msl.h"
+#endif
 
 namespace mcla::gpu {
 
@@ -59,6 +67,16 @@ class Device {
 
   plume::RenderDevice* device() const { return device_.get(); }
   plume::RenderCommandQueue* queue() const { return queue_.get(); }
+  // android: the swap chain's queue, a second hardware queue where the family has one (else the
+  // same as queue()). A present waits for its frame's semaphore, not for what was submitted after
+  // it on queue(); on Adreno vkQueuePresentKHR blocks the calling thread until that frame is done
+  // (framegen.h).
+  plume::RenderCommandQueue* present_queue() const {
+    return present_queue_ ? present_queue_.get() : queue_.get();
+  }
+  // android: held around every submission to queue() -- frame generation submits from a thread
+  // of its own (framegen.h), and a queue is externally synchronized.
+  std::mutex& queue_mutex() const { return queue_mutex_; }
   const plume::RenderDeviceCapabilities& capabilities() const { return device_->getCapabilities(); }
   const plume::RenderDeviceDescription& description() const { return device_->getDescription(); }
   const std::string& backend_info() const { return backend_info_; }
@@ -112,11 +130,30 @@ class Device {
   // One attempt on the active backend; leaves nothing behind on failure.
   bool Open(const Options& options);
   void ReportCreationFailure(const char* what, const char* name);
+#if defined(LARECOMP_GPU_HAS_METAL)
+  // macos, Metal: the SPIR-V behind each shader CreateShader made, and the
+  // pixel shader a pipeline must use instead of desc.pixelShader when the
+  // shader writes an output the pipeline has no attachment for (backend_metal.h,
+  // shader_msl.h Options). Null when that variant cannot be made.
+  struct MetalShaderSource {
+    const void* spirv = nullptr;  // the pack's mapping or a host shader array: outlives the shader
+    uint64_t size = 0;
+    uint64_t hash = 0;
+    msl::Interface interface;
+  };
+  const plume::RenderShader* MetalPixelShaderFor(const plume::RenderGraphicsPipelineDesc& desc,
+                                                 const char* name);
+  std::mutex metal_mutex_;
+  std::unordered_map<const plume::RenderShader*, MetalShaderSource> metal_shaders_;
+  std::map<std::pair<uint64_t, uint64_t>, std::unique_ptr<plume::RenderShader>> metal_variants_;
+#endif
 
   // Declaration order is destruction order in reverse: queue, device, interface.
   std::unique_ptr<plume::RenderInterface> interface_;
   std::unique_ptr<plume::RenderDevice> device_;
   std::unique_ptr<plume::RenderCommandQueue> queue_;
+  std::unique_ptr<plume::RenderCommandQueue> present_queue_;  // android
+  mutable std::mutex queue_mutex_;
   std::string backend_info_;
   Backend requested_backend_ = kDefaultBackend;
   bool debug_layer_ = false;

@@ -663,6 +663,24 @@ void Hook_NetLinkWhileUp(PPCRegister& r3) {
 // are rebuilt from the offline address.
 void Hook_NetLinkWhileDown(PPCRegister& r3) {
     (void)r3;
+#if defined(__ANDROID__) || defined(__APPLE__)  // macos: as android
+    // android: offline the SDK reports the link down, so the game never gets to Hook_NetLinkWhileUp and a switch
+    // on waited there forever ("Connecting..."). Taken here instead, two updates after the request like there:
+    // the cvar on, the player records flagged, and this update's link status up, so the sockets open online.
+    const uint32_t update = g_net_updates.fetch_add(1) + 1;
+    int on_req = kLinkOnline;
+    if (g_link_request.load() == kLinkOnline && update - g_request_update.load() >= 2) {
+        auto* mem = Mem();
+        if (mem && g_link_request.compare_exchange_strong(on_req, kLinkNone)) {
+            if (!OnlineLive()) SetOnlineCvar(true);
+            RefreshLocalPlayers(mem);
+            g_link_applied.store(1);
+            r3.u64 = rex::cvar::GetFlagByName(kOnlineCvar) == "true" ? 1 : 0;
+            LARECOMP_APP_INFO("[online] switched on while the link was down: sockets open online");
+            return;
+        }
+    }
+#endif
     int expected = kLinkOfflineFlip;
     if (!g_link_request.compare_exchange_strong(expected, kLinkNone)) return;
     auto* mem = Mem();

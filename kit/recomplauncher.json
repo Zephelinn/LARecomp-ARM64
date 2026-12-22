@@ -1,0 +1,39 @@
+{
+  "$schema": "https://recomplauncher.com/schema/recomplauncher.json",
+  "format": 1,
+  "name": "LARecomp-ARM64",
+  "repo": "Zephelinn/LARecomp-ARM64",
+  "inputs": [
+    {
+      "id": "game",
+      "label": "Your Midnight Club: Los Angeles Complete Edition for Xbox 360: its disc image (.iso), or a folder with default.xex and the xarchive_*.rpf files.",
+      "help": "The kit recompiles and builds the game from this copy on your PC. Nothing from the game is downloaded.",
+      "formats": [
+        { "type": "file", "extensions": ["iso"] },
+        { "type": "folder" }
+      ],
+      "check": { "ids": ["545407F8"] }
+    }
+  ],
+  "prepare": {
+    "program": ["lakit.exe"],
+    "args": ["prepare", "--game={input:game}", "--data={data}"],
+    "label": "Recompiling and building the game from your copy",
+    "done": ["{data}/LARecomp/larecomp.exe", "{data}/LARecomp/lakit-build.stamp"],
+    "keeps_copy": true,
+    "options": [
+      {
+        "id": "msvc_download",
+        "label": "Download Microsoft's C++ libraries and Windows SDK (about 400 MB)",
+        "note": "Needed unless Visual Studio or the Build Tools with the C++ workload are installed.",
+        "args": ["--accept-microsoft-license"],
+        "os": ["windows"],
+        "license": { "name": "Microsoft Visual Studio license terms", "url": "https://go.microsoft.com/fwlink/?LinkId=2086102" }
+      }
+    ]
+  },
+  "start": {
+    "program": ["recompdata/LARecomp/larecomp.exe"],
+    "args": ["--user_data_root={data}/user"]
+  }
+}

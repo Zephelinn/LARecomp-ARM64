@@ -1,15 +1,15 @@
 #!/bin/bash
 # build-larecomp-android.sh: build LARecomp as libmain.so for Android arm64-v8a against the SDK built by
-# build-sdk-android.sh. Runs inside the bo1-x64 container. Low load: JOBS<=3, nice, ionice.
+# build-sdk-android.sh. Runs on a Linux x86-64 build host. Low load: JOBS<=3, nice, ionice.
 # Codegen runs with the host (linux-amd64) rexglue. Without the game's default.xex (assets/default.xex, see
 # larecomp_manifest.toml) set SKIP_CODEGEN=1: the hand-written sources compile, the link is expected to fail.
 # Usage: build-larecomp-android.sh [configure|build|all]
 set -o pipefail
-L=${LARECOMP_ANDROID_ROOT:-/bo1/larecomp}
-NDK=${ANDROID_NDK:-/bo1/ndk/ndk-r30/android-ndk-r30}
+L=${LARECOMP_ANDROID_ROOT:-$HOME/larecomp-android}
+NDK=${ANDROID_NDK:-$L/android-ndk-r30}
 SRC=$L/LARecomp
 SUF=; [ "${BUILD_TYPE:-RelWithDebInfo}" = RelWithDebInfo ] || SUF=-$(echo $BUILD_TYPE | tr A-Z a-z)  # per build type folders
-B=$L/build/larecomp-android$SUF
+B=${BUILD_DIR:-$L/build/larecomp-android$SUF}  # BUILD_DIR: a separate tree, e.g. for EXTRA_CMAKE=-DLARECOMP_GPU=ON
 JOBS=${JOBS:-3}
 BT=${BUILD_TYPE:-RelWithDebInfo}
 step=${1:-all}
@@ -32,9 +32,15 @@ if [ "$step" = all ] || [ "$step" = configure ]; then
     $EXTRA_CMAKE 2>&1 | tee $B/configure.log | grep -E "CMake (Error|Warning)|error|Configuring done|Generating done" | head -40
   [ "${PIPESTATUS[0]}" = 0 ] || { grep -A10 "CMake Error" $B/configure.log | head -40; exit 1; }
 fi
+# codegen rewrites generated/rexglue.cmake from the stock template, which runs the target (arm64) rexglue;
+# put the host-tool version back before and after each build
+rerender() { grep -q REXGLUE_HOST_TOOL $SRC/generated/rexglue.cmake 2>/dev/null ||
+  python3 "$(dirname "$0")/render_rexglue_cmake.py" $L/sdk $SRC/generated/rexglue.cmake; }
 if [ "$step" = all ] || [ "$step" = build ]; then
+  rerender
   nice -n 19 ionice -c3 ninja -C $B -j $JOBS -k 0 ${TARGETS:-larecomp} > $B/build.log 2>&1; rc=$?
   echo "ninja exit=$rc errors: $(grep -c 'error:' $B/build.log) failed: $(grep -c '^FAILED' $B/build.log)"
-  grep -E 'error:' $B/build.log | sed 's|/bo1/larecomp/||' | sort | uniq -c | sort -rn | head -60
+  grep -E 'error:' $B/build.log | sed "s|$L/||" | sort | uniq -c | sort -rn | head -60
+  rerender
   [ $rc = 0 ] || exit 1
 fi

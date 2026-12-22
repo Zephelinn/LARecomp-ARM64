@@ -1,13 +1,13 @@
 #!/bin/bash
-# build-apk.sh: package LARecomp for Android as /bo1/larecomp/out/larecomp-debug.apk, without Gradle (as the BO1
-# port's build-apk.sh): javac + d8 for SDL3's Java side and LarecompActivity, aapt2 for the manifest, zip for the
-# native libraries, zipalign (16 KB) and apksigner with the BO1 port's debug key. Runs inside the bo1-x64 container.
+# build-apk.sh: package LARecomp for Android as $LARECOMP_ANDROID_ROOT/out/larecomp-debug.apk, without Gradle:
+# javac + d8 for SDL3's Java side and LarecompActivity, aapt2 for the manifest, zip for the
+# native libraries, zipalign (16 KB) and apksigner with the debug key in $ANDROID_TOOLS (or your release key). Runs on a Linux x86-64 build host.
 # No game data goes into the package.
 set -o pipefail
-L=${LARECOMP_ANDROID_ROOT:-/bo1/larecomp}
-A=${ANDROID_TOOLS:-/bo1/android}
+L=${LARECOMP_ANDROID_ROOT:-$HOME/larecomp-android}
+A=${ANDROID_TOOLS:-$L/android}
 SDK=$A/sdk; BT=$SDK/build-tools/35.0.0; JAR=$SDK/platforms/android-35/android.jar
-NDK=${ANDROID_NDK:-/bo1/ndk/ndk-r30/android-ndk-r30}/toolchains/llvm/prebuilt/linux-x86_64
+NDK=${ANDROID_NDK:-$L/android-ndk-r30}/toolchains/llvm/prebuilt/linux-x86_64
 SRC=${ANDROID_PACKAGING:-$L/LARecomp/android}
 SDLJ=$L/sdk/thirdparty/sdl3/android-project/app/src/main/java
 SUF=; [ "${BUILD_TYPE:-RelWithDebInfo}" = RelWithDebInfo ] || SUF=-$(echo $BUILD_TYPE | tr A-Z a-z)  # per build type folders

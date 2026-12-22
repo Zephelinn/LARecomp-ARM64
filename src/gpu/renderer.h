@@ -55,6 +55,7 @@
 #include "edram.h"
 #include "flicker_probe.h"
 #include "frame.h"
+#include "framegen.h"
 #include "frame_trace.h"
 #include "geometry.h"
 #include "guest_memory.h"
@@ -153,6 +154,11 @@ class Renderer final : public RenderThread::Executor {
   // present into), then the ring moves on.
   void SubmitFrameWithoutPresent();
   void ExecutePresent(PresentSource source);
+  // android: ExecutePresent with frame generation on (framegen.h).
+  void ExecutePresentGenerated(PresentSource source);
+  // The present pass and the overlay into back buffer `image` (Prepare already recorded).
+  // `timed`: the GPU timing marks around the overlay (once a frame).
+  void DrawPresentInto(plume::RenderCommandList* list, uint32_t slot, uint32_t image, bool timed);
   bool RebuildSwapChain();
   void RecordPresentPass(plume::RenderCommandList* list, uint32_t slot, uint32_t image,
                          PresentSource source);
@@ -180,6 +186,9 @@ class Renderer final : public RenderThread::Executor {
   SwapChain swap_chain_;
   PresentPass present_;     // the guest's front buffer on the window
   PostAa post_;             // the scene's anti-aliasing before the UI
+  FrameGen framegen_;       // android: frame generation
+  bool framegen_ready_ = false;   // android: framegen_ initialized
+  bool framegen_active_ = false;  // android: the last present went through it
   FlickerProbe flicker_probe_;  // diagnostic, mcla_gpu_flicker_probe
   OverlayRenderer overlay_;
   GpuTiming timing_;

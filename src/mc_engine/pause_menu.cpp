@@ -6,6 +6,7 @@
 #include "menu_items.h"
 #include "logging.h"
 #include "online/online_toast.h"
+#include "online/online_garage.h"
 #include "online/server_browser/browser_ui.h"
 #include "ui_forms.h"
 #include "ui_palette.h"
@@ -1014,6 +1015,8 @@ constexpr int kElementTypeCheckbox    = 4;
 
 std::atomic<uint32_t> g_lan_state{0};    // the SYSTEM LINK menu
 std::atomic<uint32_t> g_lan_online{0};   // its ONLINE row
+std::atomic<uint32_t> g_lan_garage{0};   // its ONLINE GARAGE / CAREER row (online/online_garage.cpp)
+constexpr const char* kLanGarageKey = "PM_RxLanGarage";
 // SERVER BROWSER rows (server_browser/browser_ui.h): one in SYSTEM LINK, one
 // in the XBOX LIVE menu ("Online"), each its own state (a state has one parent).
 constexpr const char* kLiveMenuName = "Online";
@@ -1066,9 +1069,21 @@ void EnsureLanOnlineItems() {
     GuestAppendMenuItem(lan, online);
     g_lan_online.store(online, std::memory_order_relaxed);
     g_lan_state.store(lan, std::memory_order_relaxed);
+    // ONLINE GARAGE starts the game again with every car and upgrade, saving apart from the career; in that run the
+    // row reads CAREER and goes back.
+    if (const uint32_t garage = CreateNewMenuState(kLanGarageKey)) {
+        EnsureStringTableText(kLanGarageKey, larecomp::OnlineGarageActive() ? "CAREER" : "ONLINE GARAGE");
+        GuestAppendMenuItem(lan, garage);
+        g_lan_garage.store(garage, std::memory_order_relaxed);
+    }
     MC_INFO("[online] ONLINE row added to the SYSTEM LINK menu ('{}' 0x{:08X})",
             kLanMenuName, lan);
 
+#if defined(__ANDROID__) || defined(__APPLE__)  // macos: as android
+    // android: no SERVER BROWSER rows: the browser window reads the pad through XInput only, and devices on one
+    // network find each other's relay by themselves (relay_server/relay_host.cpp)
+    return;
+#endif
     if (const uint32_t row = CreateNewMenuState(kLanBrowserKey)) {
         EnsureStringTableText(kLanBrowserKey, "SERVER BROWSER");
         GuestAppendMenuItem(lan, row);
@@ -1285,6 +1300,10 @@ constexpr double kBreakFpsVals[]     = {0.0, 5.0, 10.0, 15.0, 20.0, 30.0, 60.0};
 constexpr const char* kShadowBitVals[]  = {"0x61E0", "0x400", "0x65E0", "0x7DF0"};
 constexpr const char* kShadowBitNames[] = {"STOCK", "BLEND ONLY", "STOCK+BLEND", "ALL (BREAKS)"};
 
+// Corner of the FPS counter (show_fps_position, ui/fps_counter.cpp).
+constexpr const char* kFpsPosVals[]  = {"top_left", "top_right", "bottom_left", "bottom_right"};
+constexpr const char* kFpsPosNames[] = {"TOP LEFT", "TOP RIGHT", "BOTTOM LEFT", "BOTTOM RIGHT"};
+
 // Time of day. The four the game's own TodMenu uses (sunrise 6.0, afternoon
 // 16.75, sunset 17.4, night 23.5) plus round hours to fill the day out.
 constexpr double kTodValues[] = {0.0, 3.0, 6.0, 9.0, 12.0, 14.0,
@@ -1319,13 +1338,17 @@ constexpr const char* kButtonLayoutNames[] = {"XBOX", "PLAYSTATION", "KEYBOARD"}
 // one this launch runs (MenuItemCount): RES SCALE and VSYNC are two different
 // mechanisms, the emulated path's and the Plume renderer's own.
 const ItemDef kVideoItems[] = {
+#if !defined(__ANDROID__)  // android: the window is always the whole screen at its own size
     Bool("PM_RxFullscreen", "fullscreen", "FULLSCREEN: "),
+#endif
     XeniaOnly(Bool("PM_RxVsync", "vsync", "VSYNC: ")),
 #if defined(LARECOMP_HAS_GPU)
     NativeOnly(Bool("PM_RxGpuVsync", "mcla_gpu_vsync", "VSYNC: ")),
 #endif
+#if !defined(__ANDROID__)
     Str ("PM_RxResolution", "resolution", "RESOLUTION: ",
          kResVals, kResNames, 5, " (RESTART)"),
+#endif
     XeniaOnly(Dbl("PM_RxResScale", "resolution_scale", "RES SCALE: ",
                   kResScaleVals, 4, "%gX", " (RESTART)")),
 #if defined(LARECOMP_HAS_GPU)
@@ -1365,7 +1388,13 @@ const ItemDef kRecompItems[] = {
 // PROP DRAW DIST and BREAK FPS FLOOR patch rage::fragTuneStruct in place after
 // the game has parsed $/tune/types/fragments, so they apply live. "Prop" here
 // means a breakable fragment (pole, sign, fence, barrier), not the whole world.
+//
+// FPS COUNTER and its corner come first, as the thing to watch while trying the
+// rest (show_fps / show_fps_position, ui/fps_counter.cpp). Both live.
 const ItemDef kPerfItems[] = {
+    Bool("PM_RxShowFps",     "show_fps",                  "FPS COUNTER: "),
+    Str ("PM_RxShowFpsPos",  "show_fps_position",         "FPS COUNTER POS: ",
+         kFpsPosVals, kFpsPosNames, 4),
     Bool("PM_RxNoShadows",   "perf_no_shadows",           "SHADOWS: ", true),
     Str ("PM_RxShadowBits",  "perf_shadow_phase_bits",    "SHADOW PHASES: ",
          kShadowBitVals, kShadowBitNames, 4),
@@ -1446,8 +1475,10 @@ const ItemDef kNativeItems[] = {
     Str ("PM_RxRenderer",    kRendererCvar,           "RENDERER: ",
          kRendererVals, kRendererNames, kNumRenderers, " (RESTART)"),
 #endif
+#if !defined(__ANDROID__)  // android: Vulkan is the only API
     Str ("PM_RxGfxApi",      "graphics_backend",      "GRAPHICS API: ",
          kApiVals, kApiNames, 3, " (RESTART)"),
+#endif
 #if defined(LARECOMP_HAS_GPU)
     NativeOnly(Str ("PM_RxGpuAa",       "mcla_gpu_aa",           "NATIVE AA: ",
                     kNativeAaVals, kNativeAaNames, 3)),
@@ -1456,6 +1487,10 @@ const ItemDef kNativeItems[] = {
     NativeOnly(Bool("PM_RxGpuFsr",      "mcla_gpu_fsr",          "NATIVE FSR1: ")),
     NativeOnly(Dbl ("PM_RxGpuFsrSharp", "mcla_gpu_fsr_sharpness", "NATIVE FSR SHARP REDUCE: ",
                     kFsrSharpVals, 5, "%g")),
+    // android: Snapdragon GSR1 (live); takes FSR1's place when both are on.
+    NativeOnly(Bool("PM_RxGpuSgsr",     "mcla_gpu_sgsr",         "SNAPDRAGON GSR: ")),
+    // android: frame generation (live), a frame between every two the game makes.
+    NativeOnly(Bool("PM_RxGpuFramegen", "mcla_gpu_framegen",     "FRAME GENERATION: ")),
 #endif
 };
 
@@ -2034,7 +2069,7 @@ void ClickItem(const ItemDef& it) { ApplyItem(it, +1); }
 // the other route entirely and stops using states as rows: real row objects
 // of the game's own value class, handed to the list through its widget array.
 
-constexpr int kMaxRowsPerMenu = 17;  // DEBUG CAMERA is 6 + 3 (rear view) + 8 (free look)
+constexpr int kMaxRowsPerMenu = 19;  // PERFORMANCE is 19 (the forms size their lists by count)
 
 struct NativeRows {
     uint32_t row[kMaxRowsPerMenu] = {};     // guest row objects
@@ -3854,9 +3889,23 @@ static bool TireOffsetOnStateActivate(const char* name) {
 }
 
 void CarbonOnStateActivate(const char* name, uint32_t state) {
-    if (const uint32_t lan = g_lan_state.load(std::memory_order_relaxed); lan && state)
-        g_lan_active.store(state == lan || ReadGuestBE32(state + 32) == lan,
-                           std::memory_order_relaxed);
+    if (const uint32_t lan = g_lan_state.load(std::memory_order_relaxed); lan && state) {
+        const bool active = state == lan || ReadGuestBE32(state + 32) == lan;
+        const bool entered = active && !g_lan_active.load(std::memory_order_relaxed);
+        g_lan_active.store(active, std::memory_order_relaxed);
+#if defined(__ANDROID__) || defined(__APPLE__)  // macos: as android
+        // android: offline the SDK reports the cable unplugged, and the game answers SYSTEM LINK with "unable to
+        // start System Link". Coming into the menu switches online on for this run (not saved to larecomp.toml);
+        // ONLINE in the menu still turns it off. With mcla_online_server empty the devices on one network find
+        // each other's relay or start one (relay_server/relay_host.cpp).
+        if (entered && g_pm_probe_armed.load(std::memory_order_relaxed) && !LanOnlineChecked()) {
+            MC_INFO("[online] SYSTEM LINK opened offline: switching online on");
+            SystemLinkOnlineRequest(true);
+        }
+#else
+        (void)entered;
+#endif
+    }
 
     if (name && CvarGetBool("carbon_menu_diag")) {
         // Arming by state name does not work: the whole tree activates once
@@ -3980,6 +4029,12 @@ bool Hook_LanAccept(PPCRegister& r30, PPCRegister& r28) {
     if (menu != lan) return false;
     MC_INFO("[online] A in SYSTEM LINK on row {} (0x{:08X}{})", row, child,
             child && child == online ? ", ONLINE" : "");
+    if (const uint32_t garage = g_lan_garage.load(std::memory_order_relaxed); garage && child == garage) {
+        if (const uint32_t sound = ReadGuestBE32(kMenuSelectSound))
+            CallGuestFn1(kPlaySoundFn, sound);
+        SaveSettingsNow();
+        larecomp::OnlineGarageRestart(!larecomp::OnlineGarageActive());
+    }
     if (!online || child != online) return false;
 
     LanOnlineToggle();

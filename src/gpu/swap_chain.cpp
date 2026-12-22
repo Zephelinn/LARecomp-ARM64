@@ -27,9 +27,18 @@ bool SwapChain::Initialize(Device& device, plume::RenderWindow window, const Opt
     REXLOG_WARN("[gpu] present wait requested but {} does not support it; vsync paces presents",
                 device.backend_info());
   }
-  const plume::RenderSwapChainDesc desc(window, kFormat, kFramesInFlight + 1, present_wait_,
+#if defined(__ANDROID__)
+  // android: frame generation holds three back buffers at once -- the last frame's real one,
+  // still waiting in the presenter, and this frame's two (framegen.h). An acquire past
+  // (image count - the surface's minimum) fails, so the chain needs that many more than the
+  // compositor's own.
+  constexpr uint32_t kBufferCount = 8;
+#else
+  constexpr uint32_t kBufferCount = kFramesInFlight + 1;
+#endif
+  const plume::RenderSwapChainDesc desc(window, kFormat, kBufferCount, present_wait_,
                                         kFramesInFlight);
-  swap_chain_ = device.queue()->createSwapChain(desc);
+  swap_chain_ = device.present_queue()->createSwapChain(desc);  // android: device.h
   if (!swap_chain_) {
     REXLOG_ERROR("[gpu] Plume could not create the swap chain");
     device_ = nullptr;
@@ -116,10 +125,30 @@ bool SwapChain::Present(uint32_t image) {
   return swap_chain_->present(image, waits, 1);
 }
 
+bool SwapChain::PresentAt(uint32_t image, uint64_t desired_ns) {
+  plume::RenderCommandSemaphore* waits[] = {render_semaphores_[image].get()};
+  // Not under queue_mutex(): the present queue is Plume's to lock, and an Adreno present blocks
+  // until its frame is done, which would hold every submission back.
+  swap_chain_->setNextPresentTime(desired_ns);
+  return swap_chain_->present(image, waits, 1);
+}
+
+bool SwapChain::display_timing() const {
+  return device_ && device_->capabilities().displayTiming;
+}
+
 void SwapChain::SetVsync(bool vsync) {
+#if defined(__ANDROID__)
+  // android: Vulkan's isVsyncEnabled() is true for MAILBOX as well, so the test below never moves
+  // MAILBOX to FIFO; setting the mode wanted is cheap, and a change rebuilds through NeedsRebuild.
+  if (swap_chain_) {
+    swap_chain_->setVsyncEnabled(vsync);
+  }
+#else
   if (swap_chain_ && swap_chain_->isVsyncEnabled() != vsync) {
     swap_chain_->setVsyncEnabled(vsync);
   }
+#endif
 }
 
 void SwapChain::WaitForPresentSlot() {

@@ -20,6 +20,7 @@
 #include "fsr_easu_ps.hlsl.dxil.h"
 #include "fxaa_ps.hlsl.dxil.h"
 #include "fsr_rcas_ps.hlsl.dxil.h"
+#include "sgsr1_ps.hlsl.dxil.h"
 #include "fullscreen_vs.hlsl.dxil.h"
 #include "overlay_ps.hlsl.dxil.h"
 #include "overlay_vs.hlsl.dxil.h"
@@ -37,6 +38,11 @@
 #include "resolve_memory_ps.hlsl.dxil.h"
 #include "resolve_memory_vertex_cs.hlsl.dxil.h"
 #include "smaa_blend_ps.hlsl.dxil.h"
+#include "fg_interp_ps.hlsl.dxil.h"
+#include "fg_motion_ps.hlsl.dxil.h"
+#include "fg_order_ps.hlsl.dxil.h"
+#include "fg_pyramid_first_ps.hlsl.dxil.h"
+#include "fg_pyramid_ps.hlsl.dxil.h"
 #include "smaa_edges_ps.hlsl.dxil.h"
 #include "smaa_weights_ps.hlsl.dxil.h"
 #endif
@@ -44,6 +50,7 @@
 #include "fsr_easu_ps.hlsl.spirv.h"
 #include "fxaa_ps.hlsl.spirv.h"
 #include "fsr_rcas_ps.hlsl.spirv.h"
+#include "sgsr1_ps.hlsl.spirv.h"
 #include "fullscreen_vs.hlsl.spirv.h"
 #include "overlay_ps.hlsl.spirv.h"
 #include "overlay_vs.hlsl.spirv.h"
@@ -61,6 +68,11 @@
 #include "resolve_memory_ps.hlsl.spirv.h"
 #include "resolve_memory_vertex_cs.hlsl.spirv.h"
 #include "smaa_blend_ps.hlsl.spirv.h"
+#include "fg_interp_ps.hlsl.spirv.h"
+#include "fg_motion_ps.hlsl.spirv.h"
+#include "fg_order_ps.hlsl.spirv.h"
+#include "fg_pyramid_first_ps.hlsl.spirv.h"
+#include "fg_pyramid_ps.hlsl.spirv.h"
 #include "smaa_edges_ps.hlsl.spirv.h"
 #include "smaa_weights_ps.hlsl.spirv.h"
 #endif
@@ -114,6 +126,11 @@ inline HostShaderBlob FsrRcasPixelShader() {
   return MCLA_GPU_HOST_SHADER_BLOB(fsr_rcas_ps);
 }
 
+// android: Snapdragon GSR1 on the present, one pass from the gamma-applied image to the letterbox.
+inline HostShaderBlob Sgsr1PixelShader() {
+  return MCLA_GPU_HOST_SHADER_BLOB(sgsr1_ps);
+}
+
 inline HostShaderBlob PresentStretchPixelShader() {
   return MCLA_GPU_HOST_SHADER_BLOB(present_stretch_ps);
 }
@@ -134,6 +151,25 @@ inline HostShaderBlob SmaaPixelShader(int pass) {
   }
   return pass == 2 ? MCLA_GPU_HOST_SHADER_BLOB(smaa_weights_ps)
                    : MCLA_GPU_HOST_SHADER_BLOB(smaa_blend_ps);
+}
+
+// android: frame generation (framegen.h): the luma pyramid (the first level from the two scene
+// images), the motion search, the front buffer's channel order, the frame halfway.
+inline HostShaderBlob FgPyramidPixelShader(bool first) {
+  return first ? MCLA_GPU_HOST_SHADER_BLOB(fg_pyramid_first_ps)
+               : MCLA_GPU_HOST_SHADER_BLOB(fg_pyramid_ps);
+}
+
+inline HostShaderBlob FgMotionPixelShader() {
+  return MCLA_GPU_HOST_SHADER_BLOB(fg_motion_ps);
+}
+
+inline HostShaderBlob FgOrderPixelShader() {
+  return MCLA_GPU_HOST_SHADER_BLOB(fg_order_ps);
+}
+
+inline HostShaderBlob FgInterpPixelShader() {
+  return MCLA_GPU_HOST_SHADER_BLOB(fg_interp_ps);
 }
 
 // The resolve conversion (resolve_ps.hlsl) by source kind.

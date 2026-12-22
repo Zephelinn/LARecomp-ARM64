@@ -88,6 +88,16 @@ class PresentPass {
   // (the flicker probe); not counted in the summary.
   void DrawUnscaled(plume::RenderCommandList* list);
 
+  // android: Prepare presents this image instead of the front buffer while set (frame
+  // generation's frame, framegen.h): `slot`, `width` x `height` texels, read like the front buffer.
+  void SetSourceOverride(uint32_t slot, uint32_t width, uint32_t height) {
+    override_slot_ = slot;
+    override_width_ = width;
+    override_height_ = height;
+  }
+  void ClearSourceOverride() { override_slot_ = 0xFFFFFFFFu; }
+  uint32_t source_slot() const { return source_slot_; }
+
   // What Prepare bound for this frame.
   bool source_ready() const { return source_ready_; }
   uint32_t source_width() const { return source_width_; }
@@ -144,14 +154,27 @@ class PresentPass {
     int32_t input_max_y;
   };
   static_assert(sizeof(EasuPush) <= 32 && sizeof(RcasPush) <= 32);
+  // android: Snapdragon GSR1 (mcla_gpu_sgsr), one pass from chain_[0] into the letterbox.
+  struct SgsrPush {  // hlsl/sgsr1_ps.hlsl
+    uint32_t source;
+    float origin_x;
+    float origin_y;
+    float output_size_inv_x;
+    float output_size_inv_y;
+    float input_width;
+    float input_height;
+  };
+  static_assert(sizeof(SgsrPush) <= 32);
   // chain_[0] the table's output at the source size, [1..n] the EASU passes',
   // [n + 1] RCAS's when the stretch follows.
-  enum class Route : uint8_t { kBilinear, kFsr, kFsrStretch };
+  enum class Route : uint8_t { kBilinear, kFsr, kFsrStretch, kSgsr };
   // `index` at `width` x `height` (HostPasses::EnsureImage); counted when it
   // cannot be made.
   bool EnsureIntermediate(uint32_t index, uint32_t width, uint32_t height);
   // Prepare's FSR1 half: the passes before the back buffer's, and route_.
   void PrepareFsr(plume::RenderCommandList* list, const Fit& fit);
+  // android: Prepare's SGSR1 half: the table into chain_[0], and route_.
+  void PrepareSgsr(plume::RenderCommandList* list, const Fit& fit);
 
   Device* device_ = nullptr;
   FrameRing* frames_ = nullptr;
@@ -171,6 +194,8 @@ class PresentPass {
   std::unique_ptr<plume::RenderPipeline> rcas_pipeline_;          // into the back buffer
   std::unique_ptr<plume::RenderPipeline> rcas_offscreen_pipeline_;  // into an intermediate
   std::unique_ptr<plume::RenderPipeline> stretch_pipeline_;       // into the back buffer
+  std::unique_ptr<plume::RenderShader> sgsr_shader_;               // android: SGSR1
+  std::unique_ptr<plume::RenderPipeline> sgsr_pipeline_;           // into the back buffer
   std::array<HostImage, kMaxFsrPasses + 2> chain_;
   Route route_ = Route::kBilinear;
   uint32_t final_ = 0;  // the chain_ entry Draw reads
@@ -194,6 +219,9 @@ class PresentPass {
   uint32_t source_width_ = 0;
   uint32_t source_height_ = 0;
   bool source_ready_ = false;
+  uint32_t override_slot_ = 0xFFFFFFFFu;  // android: SetSourceOverride
+  uint32_t override_width_ = 0;
+  uint32_t override_height_ = 0;
 
   bool reported_unreadable_ = false;
   bool reported_zero_ramp_ = false;
@@ -207,6 +235,7 @@ class PresentPass {
     uint64_t fsr = 0;          // presents through FSR1 (stretched ones among them)
     uint64_t fsr_stretched = 0;
     uint64_t fsr_failed = 0;   // FSR1 asked, an intermediate could not be made
+    uint64_t sgsr = 0;         // android: presents through SGSR1
   };
   Stats stats_;
 };

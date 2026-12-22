@@ -66,6 +66,10 @@ class SwapChain {
   bool Acquire(plume::RenderCommandSemaphore* signal, uint32_t* image);
   // Presents `image` once its render-finished semaphore is signalled.
   bool Present(uint32_t image);
+  // android: Present, shown no earlier than `desired_ns` (steady_clock, CLOCK_MONOTONIC; 0: as
+  // soon as it is ready) where the chain has VK_GOOGLE_display_timing (framegen.h).
+  bool PresentAt(uint32_t image, uint64_t desired_ns);
+  bool display_timing() const;
 
   void SetVsync(bool vsync);
   void WaitForPresentSlot();  // no-op unless present wait is active
@@ -83,7 +87,13 @@ class SwapChain {
   plume::RenderFormat format() const { return kFormat; }
 
  private:
+#if defined(__ANDROID__)
+  // android: Android swap chains are RGBA; B8G8R8A8 cannot back these image usages there (the loader's
+  // AHardwareBuffer check fails and vkCreateSwapchainKHR returns VK_ERROR_SURFACE_LOST_KHR).
+  static constexpr plume::RenderFormat kFormat = plume::RenderFormat::R8G8B8A8_UNORM;
+#else
   static constexpr plume::RenderFormat kFormat = plume::RenderFormat::B8G8R8A8_UNORM;
+#endif
 
   bool BuildPerImageObjects();
 

@@ -514,6 +514,88 @@ index 0000000..abee1de
 +void AndroidReportFatalSignal(int signal_number, siginfo_t* info, void* context);
 +
 +}  // namespace rex
+diff --git a/include/rex/system/mcla_online.h b/include/rex/system/mcla_online.h
+new file mode 100644
+index 0000000..a1fb80c
+--- /dev/null
++++ b/include/rex/system/mcla_online.h
+@@ -0,0 +1,55 @@
++#pragma once
++// android: the online client of LARecomp (Midnight Club: Los Angeles) -- System Link across devices through
++// LARecomp's relay (LARecomp src/mc_engine/online/relay_server, protocol in mcla_online_protocol.h).
++//
++// With mcla_online_enable on, the first time the guest asks for its address (XNetGetTitleXnAddr) the client starts:
++// it finds the relay (mcla_online_server; empty or "auto": a relay on the local network that answers a broadcast,
++// else one started in this process through the starter the title registered), registers, and takes the virtual IP
++// (10.x.x.x) the relay hands out as the title's address. A UDP socket the guest binds while online is relayed: its
++// native socket is bound to 127.0.0.1 instead; the guest's sends become relay messages, and what the relay delivers
++// for its port arrives on it from a loopback socket that stands for the remote (virtual IP, port) -- so select,
++// non-blocking reads and the rest work on the native socket as before, and recvfrom reports the remote's address.
++// No answer within mcla_online_connect_timeout_ms switches mcla_online_enable off again.
++//
++// LARecomp's game-side code (system_link.cpp, pause_menu.cpp, the server browser) reads these cvars by name:
++// mcla_online_enable, mcla_online_server, mcla_online_port, mcla_online_connect_timeout_ms.
++
++#include <cstdint>
++
++namespace rex::system::mcla_online {
++
++// mcla_online_enable.
++bool Enabled();
++// Starts the client if online and not started yet (blocks up to the connect timeout). False: offline (the cvar is
++// off afterwards when the connection failed).
++bool EnsureStarted();
++// The relay's address for this process, host order (10.x.x.x); 0 while there is none.
++uint32_t VirtualIp();
++// The XUID the guest is told: online, one of this process's own (every device's default profile has the same
++// XUID, and the session takes two players with one XUID for one); offline `profile_xuid`. The profile keeps its
++// XUID, so its saves stay where they are.
++uint64_t GuestXuid(uint64_t profile_xuid);
++
++// A guest UDP socket bound to `guest_port` while online, whose native socket listens on 127.0.0.1:`native_port`.
++void RegisterSocket(uint16_t guest_port, uint16_t native_port);
++void UnregisterSocket(uint16_t guest_port);
++// A guest send from a relayed socket: `dest_ip` host order, broadcast for 255.255.255.255 or x.x.x.255;
++// `dest_port` the guest's destination port (host order).
++int Send(uint16_t guest_port, uint32_t dest_ip, uint16_t dest_port, const uint8_t* data, uint32_t len);
++// The remote a datagram that arrived from 127.0.0.1:`loopback_port` stands for (host order). False: not one.
++bool Remote(uint16_t loopback_port, uint32_t* ip, uint16_t* port);
++// The relay this process registered with ("a.b.c.d", port host order): found on the local network, started here
++// (127.0.0.1) or configured. False while there is none.
++bool ServerEndpoint(char* host, size_t host_size, uint16_t* port);
++
++// The title's own relay, started when no relay answers on the local network ("auto"): returns true when one now
++// listens on `port`. LARecomp registers it at start.
++using RelayStarter = bool (*)(uint16_t port);
++void SetRelayStarter(RelayStarter starter);
++
++// The UDP port relays answer "where is a relay" broadcasts on (LARecomp relay_host.cpp).
++constexpr uint16_t kDiscoveryPort = 31002;
++constexpr char kDiscoveryAsk[] = "LARECOMP_RELAY?";
++constexpr char kDiscoveryAnswer[] = "LARECOMP_RELAY!";
++
++}  // namespace rex::system::mcla_online
+diff --git a/include/rex/system/xsocket.h b/include/rex/system/xsocket.h
+index a1b4443..1b66b3b 100644
+--- a/include/rex/system/xsocket.h
++++ b/include/rex/system/xsocket.h
+@@ -95,6 +95,8 @@ class XSocket : public XObject {
+ 
+   uint64_t native_handle() const { return native_handle_; }
+   uint16_t bound_port() const { return bound_port_; }
++  // android: bound while LARecomp's online client is on: carried by the relay (rex/system/mcla_online.h).
++  bool relayed() const { return relayed_; }
+ 
+   X_STATUS Initialize(AddressFamily af, Type type, Protocol proto);
+   X_STATUS Close();
+@@ -140,6 +142,7 @@ class XSocket : public XObject {
+   uint16_t bound_port_ = 0;
+ 
+   bool broadcast_socket_ = false;
++  bool relayed_ = false;  // android: rex/system/mcla_online.h
+ 
+   std::unique_ptr<rex::thread::Event> event_;
+   std::mutex incoming_packet_mutex_;
 diff --git a/include/rex/thread/fiber.h b/include/rex/thread/fiber.h
 index 352af67..783a76e 100644
 --- a/include/rex/thread/fiber.h
@@ -628,6 +710,148 @@ index 50638d6..efe45b9 100644
  
  namespace rex {
  namespace ui {
+diff --git a/src/audio/sdl/sdl_audio_driver.cpp b/src/audio/sdl/sdl_audio_driver.cpp
+index 20a2cd8..1e1894a 100644
+--- a/src/audio/sdl/sdl_audio_driver.cpp
++++ b/src/audio/sdl/sdl_audio_driver.cpp
+@@ -11,6 +11,7 @@
+ 
+ #include <algorithm>
+ #include <array>
++#include <cstdio>
+ #include <cstring>
+ 
+ #include <rex/assert.h>
+@@ -20,11 +21,28 @@
+ #include <rex/audio/sdl/sdl_audio_driver.h>
+ #include <rex/cvar.h>
+ #include <rex/dbg.h>
++#include <rex/filesystem.h>
+ #include <rex/logging.h>
+ #include <rex/perf/counter.h>
+ #include <SDL3/SDL.h>
+ 
+ REXCVAR_DEFINE_BOOL(audio_mute, false, "Audio", "Mute audio output");
++// A title that renders stereo music into all four corners with a small delay on the rear pair (a cheap widening
++// trick) sounds out of step with itself once a 5.1 render is folded onto two speakers. These set the stereo
++// fold's weights; negative keeps the BS.775 default (0.7071 = -3 dB).
++REXCVAR_DEFINE_DOUBLE(audio_fold_surround, -1.0, "Audio",
++                      "Weight of the rear pair in the 5.1 -> stereo fold (0..1; negative: default 0.7071)")
++    .range(-1.0, 1.0);
++REXCVAR_DEFINE_DOUBLE(audio_fold_center, -1.0, "Audio",
++                      "Weight of the centre in the 5.1 -> stereo fold (0..1; negative: default 0.7071)")
++    .range(-1.0, 1.0);
++REXCVAR_DEFINE_BOOL(audio_force_stereo, false, "Audio",
++                    "Fold to stereo here even when the device reports more channels (its own downmix, e.g. "
++                    "macOS on laptop speakers, then never sees the rear pair)");
++REXCVAR_DEFINE_INT32(audio_dump_seconds, 0, "Audio",
++                     "Diagnostics: write the first N seconds of the guest's 6-channel render (48 kHz, float, "
++                     "big-endian, 256-sample planar frames) to audio_dump.f32 in the data folder. 0: off.")
++    .range(0, 120);
+ 
+ namespace rex::audio::sdl {
+ 
+@@ -75,7 +93,7 @@ bool SDLAudioDriver::Initialize() {
+ 
+   // A 1-channel device gets the stereo fold too, then SDL collapses to mono.
+   // Handing it a 6ch stream instead would use SDL's own downmix.
+-  if (obtained_spec.channels <= 2) {
++  if (obtained_spec.channels <= 2 || REXCVAR_GET(audio_force_stereo)) {
+     SDL_DestroyAudioStream(sdl_stream_);
+     sdl_stream_ = nullptr;
+     desired_spec.channels = 2;
+@@ -100,6 +118,15 @@ bool SDLAudioDriver::Initialize() {
+   REXAPU_INFO("audio endpoint '{}': {} ch, {} Hz, format 0x{:04X}; submitting {} ch",
+               device_name ? device_name : "?", obtained_spec.channels, obtained_spec.freq,
+               static_cast<uint32_t>(obtained_spec.format), static_cast<int>(sdl_device_channels_));
++  if (REXCVAR_GET(audio_fold_surround) >= 0.0 || REXCVAR_GET(audio_fold_center) >= 0.0) {
++    StereoFold fold = GetStereoFold();
++    if (REXCVAR_GET(audio_fold_surround) >= 0.0) fold.surround = float(REXCVAR_GET(audio_fold_surround));
++    if (REXCVAR_GET(audio_fold_center) >= 0.0) fold.center = float(REXCVAR_GET(audio_fold_center));
++    fold.scale = 1.0f / (1.0f + std::max(fold.center, fold.surround));
++    SetStereoFold(fold);
++    REXAPU_INFO("audio stereo fold: centre {:.3f}, rear {:.3f}, scale {:.3f}", fold.center, fold.surround,
++                fold.scale);
++  }
+ 
+   if (!SDL_ResumeAudioDevice(sdl_device)) {
+     REXAPU_ERROR("SDL_ResumeAudioDevice() failed: {}", SDL_GetError());
+@@ -124,6 +151,31 @@ void SDLAudioDriver::SubmitFrame(uint32_t frame_ptr) {
+ 
+   std::memcpy(output_frame, input_frame, frame_samples_ * sizeof(float));
+ 
++  // audio_dump_seconds: the raw render, as the guest wrote it, for measuring its channels offline.
++  if (const int32_t dump_seconds = REXCVAR_GET(audio_dump_seconds); dump_seconds > 0) {
++    static FILE* dump = nullptr;
++    static uint64_t dumped = 0;
++    static bool done = false;
++    if (!done) {
++      if (!dump) {
++        const auto path = rex::filesystem::GetExecutableFolder() / "audio_dump.f32";
++        dump = std::fopen(path.string().c_str(), "wb");
++        REXAPU_INFO("audio dump: writing {} s to {}", dump_seconds, path.string());
++        if (!dump) done = true;
++      }
++      if (dump) {
++        std::fwrite(output_frame, sizeof(float), frame_samples_, dump);
++        dumped += channel_samples_;
++        if (dumped >= uint64_t(dump_seconds) * frame_frequency_) {
++          std::fclose(dump);
++          dump = nullptr;
++          done = true;
++          REXAPU_INFO("audio dump: done, {} samples per channel", dumped);
++        }
++      }
++    }
++  }
++
+   static uint32_t sdl_submit_count = 0;
+   if (sdl_submit_count < 10) {
+     REXAPU_DEBUG("SDLAudioDriver::SubmitFrame: frame_ptr={:08X} queued_count={}", frame_ptr,
+diff --git a/src/codegen/project_recompiler.cpp b/src/codegen/project_recompiler.cpp
+index 240bcb0..9701872 100644
+--- a/src/codegen/project_recompiler.cpp
++++ b/src/codegen/project_recompiler.cpp
+@@ -34,6 +34,9 @@
+ #include <rex/runtime.h>
+ #include <rex/system/user_module.h>
+ #include <rex/system/xex_module.h>
++#include <rex/cvar.h>
++#include <rex/memory.h>
++#include <fstream>
+ 
+ #include <chrono>
+ 
+@@ -42,6 +45,10 @@
+ #include "file_io.h"
+ #include "template_registry_internal.h"
+ 
++// larecomp-arm64 kit: --dump_xex_image=<file> writes the loaded executable image (the player's own default.xex,
++// decrypted and decompressed) for the kit's shader pack step, which scans it for the shader containers it holds.
++REXCVAR_DEFINE_STRING(dump_xex_image, "", "Codegen", "Write the loaded entrypoint image to this file");
++
+ namespace rex::codegen {
+ 
+ namespace {
+@@ -257,6 +264,18 @@ Result<void> ProjectRecompiler::Run(const ProjectRecompilerOptions& opts) {
+                      fmt::format("Failed to load entrypoint XEX: {:#x}", rtStatus));
+   }
+ 
++  if (const std::string dump = REXCVAR_GET(dump_xex_image); !dump.empty()) {
++    auto* xm = runtime->kernel_state()->GetExecutableModule()->xex_module();
++    const uint32_t base = xm->base_address(), size = xm->image_size();
++    const auto* p = runtime->memory()->TranslateVirtual<const char*>(base);
++    std::ofstream out(fs::path(dump), std::ios::binary);
++    out.write(p, std::streamsize(size));
++    if (!out) {
++      return Err<void>(ErrorCategory::IO, fmt::format("Failed to write image dump {}", dump));
++    }
++    REXCODEGEN_INFO("Wrote image 0x{:08X}+0x{:X} to {}", base, size, dump);
++  }
++
+   auto entry_display_name = std::filesystem::path(targeted[0].config.filePath).filename().string();
+   ReportBinaryInfo(opts.reporter, entry_display_name,
+                    *runtime->kernel_state()->GetExecutableModule()->xex_module());
 diff --git a/src/core/CMakeLists.txt b/src/core/CMakeLists.txt
 index 1ddafd0..33f2826 100644
 --- a/src/core/CMakeLists.txt
@@ -817,7 +1041,7 @@ index 4fe1ca6..e0850ed 100644
  void Fiber::Destroy() {
    // Thread fibers are destroyed from the owning thread itself.
 diff --git a/src/core/filesystem_posix.cpp b/src/core/filesystem_posix.cpp
-index ef5bdf4..8108329 100644
+index ef5bdf4..61f43cc 100644
 --- a/src/core/filesystem_posix.cpp
 +++ b/src/core/filesystem_posix.cpp
 @@ -10,6 +10,7 @@
@@ -828,7 +1052,7 @@ index ef5bdf4..8108329 100644
  #include <stdio.h>
  #include <string.h>
  
-@@ -100,10 +101,22 @@ std::filesystem::path GetExecutablePath() {
+@@ -100,10 +101,41 @@ std::filesystem::path GetExecutablePath() {
  }
  
  std::filesystem::path GetExecutableFolder() {
@@ -837,6 +1061,25 @@ index ef5bdf4..8108329 100644
 +  // files directory (set by SDL_main, rex/main_android.h)
 +  if (const char* files = std::getenv("REX_ANDROID_FILES_DIR")) {
 +    return std::filesystem::path(files);
++  }
++#endif
++#if REX_PLATFORM_MAC
++  // macos: an app bundle is read-only and replaced on update; what other platforms keep next to the executable
++  // (game data, assets, config) lives in ~/Library/Application Support/<bundle name> instead
++  {
++    const std::filesystem::path exe = GetExecutablePath();
++    const std::filesystem::path macos_dir = exe.parent_path();
++    const std::filesystem::path contents = macos_dir.parent_path();
++    if (macos_dir.filename() == "MacOS" && contents.filename() == "Contents" &&
++        contents.parent_path().extension() == ".app") {
++      if (const char* home = std::getenv("HOME")) {
++        const std::filesystem::path dir = std::filesystem::path(home) / "Library" / "Application Support" /
++                                          contents.parent_path().stem();
++        std::error_code ec;
++        std::filesystem::create_directories(dir, ec);
++        return dir;
++      }
++    }
 +  }
 +#endif
    return GetExecutablePath().parent_path();
@@ -2709,6 +2952,982 @@ index ecbd940..ccf59ff 100644
  
    // Begin loading.
    // TODO(Triang3l): Going from one descriptor to another on per-array-layer
+diff --git a/src/input/sdl/sdl_input_driver.cpp b/src/input/sdl/sdl_input_driver.cpp
+index c7c440d..d3f61be 100644
+--- a/src/input/sdl/sdl_input_driver.cpp
++++ b/src/input/sdl/sdl_input_driver.cpp
+@@ -12,6 +12,8 @@
+ #include <array>
+ #include <filesystem>
+ 
++#include <rex/filesystem.h>
++
+ #include <rex/assert.h>
+ #include <rex/chrono/clock.h>
+ #include <rex/cvar.h>
+@@ -95,15 +97,47 @@ void SDLInputDriver::OnWindowAvailable(rex::ui::Window* window) {
+       }
+       SDL_Gamepad_initialized_ = true;
+ 
++      // android: pads already connected only announce themselves (SDL_EVENT_GAMEPAD_ADDED) when the gamepad
++      // subsystem first comes up. The title's own pad layer (LARecomp ui/gamepad.cpp, controller toasts) brings
++      // it up before this watch exists, so those events went by unseen and a pad connected before the start did
++      // nothing until it was switched off and on. Every pad present now is queued as added; a second ADDED for
++      // the same pad is ignored (OnControllerDeviceAddedLocked).
++      int present_count = 0;
++      if (SDL_JoystickID* present = SDL_GetGamepads(&present_count)) {
++        for (int i = 0; i < present_count; ++i) {
++          SDL_Event added = {};
++          added.type = SDL_EVENT_GAMEPAD_ADDED;
++          added.gdevice.type = SDL_EVENT_GAMEPAD_ADDED;
++          added.gdevice.which = present[i];
++          HandleEvent(added);
++        }
++        SDL_free(present);
++      }
++      if (present_count > 0) {
++        REXLOG_INFO("SDL: {} gamepad(s) already connected at start", present_count);
++      }
++
+       // Load custom controller mappings if available
+       if (!REXCVAR_GET(hid_mappings_file).empty()) {
+         std::filesystem::path mappings_path(REXCVAR_GET(hid_mappings_file));
++        // A relative name is also looked for next to the executable and in the data folder: an app started from
++        // Finder (macos) or by Android runs with "/" as its working directory.
++        if (mappings_path.is_relative() && !std::filesystem::exists(mappings_path)) {
++          for (const auto& dir : {rex::filesystem::GetExecutablePath().parent_path(),
++                                  rex::filesystem::GetExecutableFolder()}) {
++            std::error_code ec;
++            if (std::filesystem::exists(dir / mappings_path, ec)) {
++              mappings_path = dir / mappings_path;
++              break;
++            }
++          }
++        }
+         if (!std::filesystem::exists(mappings_path)) {
+           REXLOG_WARN("SDL GameControllerDB: file '{}' does not exist.",
+                       REXCVAR_GET(hid_mappings_file));
+         } else {
+           auto mappings_result =
+-              SDL_AddGamepadMappingsFromFile(REXCVAR_GET(hid_mappings_file).c_str());
++              SDL_AddGamepadMappingsFromFile(mappings_path.string().c_str());
+           if (mappings_result < 0) {
+             REXLOG_ERROR("SDL GameControllerDB: error loading file '{}': {}.",
+                          REXCVAR_GET(hid_mappings_file), mappings_result);
+@@ -441,6 +475,10 @@ void SDLInputDriver::ProcessEventLocked(const SDL_Event& event) {
+ }
+ 
+ void SDLInputDriver::OnControllerDeviceAddedLocked(const SDL_Event& event) {
++  // Already open: the pads queued at start (OnWindowAvailable) can also arrive as SDL's own ADDED events.
++  if (GetControllerIndexFromInstanceID(event.gdevice.which)) {
++    return;
++  }
+   const auto controller = SDL_OpenGamepad(event.gdevice.which);
+   if (!controller) {
+     assert_always();
+diff --git a/src/kernel/xam/apps/xgi_app.cpp b/src/kernel/xam/apps/xgi_app.cpp
+index 2b222da..180c8d3 100644
+--- a/src/kernel/xam/apps/xgi_app.cpp
++++ b/src/kernel/xam/apps/xgi_app.cpp
+@@ -10,7 +10,11 @@
+  */
+ 
+ #include <rex/kernel/xam/apps/xgi_app.h>
++#include <cstring>
++#include <random>
++
+ #include <rex/logging.h>
++#include <rex/system/mcla_online.h>
+ #include <rex/thread.h>
+ 
+ namespace rex {
+@@ -113,6 +117,44 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
+           "{:08X})",
+           session_ptr, flags, num_slots_public, num_slots_private, user_xuid, session_info_ptr,
+           nonce_ptr);
++      // android: the host's XSESSION_INFO (session id, host XNADDR, key-exchange key) and nonce were left as the
++      // game had them, zero, and System Link answered QUICK CRUISE / CREATE MATCH with "a networking problem
++      // occurred". A host (flags & 1) gets a fresh System Link id and key and its own address; a joiner keeps the
++      // info it copied from the host's search answer.
++      if (session_info_ptr && (flags & 1)) {
++        static std::mt19937_64 rng{std::random_device{}()};
++        uint8_t* info = memory_->TranslateVirtual<uint8_t*>(session_info_ptr);
++        const uint64_t id = rng();
++        std::memcpy(info, &id, 8);
++        info[0] &= 0x0F;  // XNKID of a System Link session: top nibble 0
++        uint8_t* xn = info + 8;  // XNADDR: ina, inaOnline, wPortOnline, abEnet[6], abOnline[20]
++        std::memset(xn, 0, 36);
++        const uint32_t vip = mcla_online::VirtualIp();
++        if (vip) {
++          const uint8_t ip[4] = {uint8_t(vip >> 24), uint8_t(vip >> 16), uint8_t(vip >> 8), uint8_t(vip)};
++          std::memcpy(xn + 0, ip, 4);
++          std::memcpy(xn + 4, ip, 4);
++          xn[8] = 1000 >> 8;
++          xn[9] = 1000 & 0xFF;
++          const uint8_t mac[6] = {0x02, 0x4C, 0x41, ip[1], ip[2], ip[3]};
++          std::memcpy(xn + 10, mac, 6);
++          std::memcpy(xn + 16, mac, 6);
++        } else {
++          const uint8_t lo[4] = {127, 0, 0, 1};
++          std::memcpy(xn + 0, lo, 4);
++          std::memset(xn + 10, 0xCC, 6);
++        }
++        const uint64_t k0 = rng(), k1 = rng();
++        std::memcpy(info + 44, &k0, 8);
++        std::memcpy(info + 52, &k1, 8);
++        REXKRNL_INFO("XGISessionCreate: System Link host session, host address {}.{}.{}.{}", xn[0], xn[1], xn[2],
++                     xn[3]);
++      }
++      if (nonce_ptr) {
++        static std::mt19937_64 nonce_rng{std::random_device{}()};
++        const uint64_t nonce = nonce_rng() | 1;
++        std::memcpy(memory_->TranslateVirtual<uint8_t*>(nonce_ptr), &nonce, 8);
++      }
+       return X_E_SUCCESS;
+     }
+     case 0x000B0011: {
+@@ -140,6 +182,12 @@ X_HRESULT XgiApp::DispatchMessageSync(uint32_t message, uint32_t buffer_ptr,
+                     user_count, xuid_array_ptr, user_index_array, private_slots_array);
+       return X_E_SUCCESS;
+     }
++    case 0x000B0013: {
++      // android: sent by a System Link host while its session runs (XSessionModify-like, 20 bytes); unimplemented it
++      // failed and the game deleted the session.
++      REXKRNL_DEBUG("XGI 0x000B0013 ({} bytes): taken as done", buffer_length);
++      return X_E_SUCCESS;
++    }
+     case 0x000B0014: {
+       assert_true(!buffer_length || buffer_length == 16);
+ 
+diff --git a/src/kernel/xam/xam_net.cpp b/src/kernel/xam/xam_net.cpp
+index 58e36a4..6070c0e 100644
+--- a/src/kernel/xam/xam_net.cpp
++++ b/src/kernel/xam/xam_net.cpp
+@@ -12,7 +12,10 @@
+ // Disable warnings about unused parameters for kernel functions
+ #pragma GCC diagnostic ignored "-Wunused-parameter"
+ 
++#include <atomic>
++#include <cerrno>
+ #include <cstring>
++#include <random>
+ 
+ #if REX_PLATFORM_MAC
+ #include <sys/select.h>
+@@ -23,11 +26,13 @@
+ #include <rex/kernel/xam/private.h>
+ #include <rex/kernel/xboxkrnl/error.h>
+ #include <rex/kernel/xboxkrnl/threading.h>
++#include <rex/cvar.h>
+ #include <rex/logging.h>
+ #include <rex/hook.h>
+ #include <rex/types.h>
+ #include <rex/string.h>
+ #include <rex/system/kernel_state.h>
++#include <rex/system/mcla_online.h>
+ #include <rex/system/xevent.h>
+ #include <rex/system/xsocket.h>
+ #include <rex/system/xthread.h>
+@@ -44,12 +49,21 @@
+ #include <sys/socket.h>
+ #endif
+ 
++REXCVAR_DECLARE(bool, mcla_net_trace);  // xsocket.cpp
++
+ namespace rex {
+ namespace kernel {
+ namespace xam {
+ using namespace rex::system;
+ using namespace rex::system::xam;
+ 
++// android: the first calls of the guest's network API, by name (online System Link bring-up)
++// A call repeating the previous one is not logged again (the address is polled every frame).
++static std::atomic<int> g_netcall_trace{0};
++static std::atomic<const char*> g_netcall_last{nullptr};
++#define NETCALL(name)                                                                       do {                                                                                        if (REXCVAR_GET(mcla_net_trace) && g_netcall_last.exchange(name) != (name) &&                 g_netcall_trace.fetch_add(1) < 2000)                                                    REXKRNL_INFO("[netcall] {}", name);                                                   } while (0)
++
++
+ // https://github.com/G91/TitanOffLine/blob/1e692d9bb9dfac386d08045ccdadf4ae3227bb5e/xkelib/xam/xamNet.h
+ enum {
+   XNCALLER_INVALID = 0x0,
+@@ -183,6 +197,7 @@ struct XNetStartupParams {
+ XNetStartupParams xnet_startup_params = {};
+ 
+ u32 NetDll_XNetStartup_entry(u32 caller, ppc_ptr_t<XNetStartupParams> params) {
++  NETCALL("XNetStartup");
+   if (params) {
+     assert_true(params->cfgSizeOfStruct == sizeof(XNetStartupParams));
+     std::memcpy(&xnet_startup_params, params, sizeof(XNetStartupParams));
+@@ -203,6 +218,7 @@ u32 NetDll_XNetStartup_entry(u32 caller, ppc_ptr_t<XNetStartupParams> params) {
+ }
+ 
+ u32 NetDll_XNetCleanup_entry(u32 caller, mapped_void params) {
++  NETCALL("XNetCleanup");
+   auto xam = REX_KERNEL_STATE()->GetKernelModule<XamModule>("xam.xex");
+   // auto xnet = xam->xnet();
+   // xam->set_xnet(nullptr);
+@@ -215,6 +231,7 @@ u32 NetDll_XNetCleanup_entry(u32 caller, mapped_void params) {
+ 
+ u32 NetDll_XNetGetOpt_entry(u32 one, u32 option_id, mapped_void buffer_ptr,
+                             mapped_u32 buffer_size) {
++  NETCALL("XNetGetOpt");
+   assert_true(one == 1);
+   switch (option_id) {
+     case 1:
+@@ -231,6 +248,7 @@ u32 NetDll_XNetGetOpt_entry(u32 one, u32 option_id, mapped_void buffer_ptr,
+ }
+ 
+ u32 NetDll_XNetRandom_entry(u32 caller, mapped_void buffer_ptr, u32 length) {
++  NETCALL("XNetRandom");
+   // For now, constant values.
+   // This makes replicating things easier.
+   std::memset(buffer_ptr, 0xBB, length);
+@@ -239,6 +257,7 @@ u32 NetDll_XNetRandom_entry(u32 caller, mapped_void buffer_ptr, u32 length) {
+ }
+ 
+ u32 NetDll_WSAStartup_entry(u32 caller, u16 version, ppc_ptr_t<X_WSADATA> data_ptr) {
++  NETCALL("WSAStartup");
+ // TODO(benvanik): abstraction layer needed.
+ #if REX_PLATFORM_WIN32
+   WSADATA wsaData;
+@@ -287,10 +306,53 @@ u32 NetDll_WSAStartup_entry(u32 caller, u16 version, ppc_ptr_t<X_WSADATA> data_p
+ }
+ 
+ u32 NetDll_WSACleanup_entry(u32 caller) {
++  NETCALL("WSACleanup");
+   // This does nothing. Xenia needs WSA running.
+   return 0;
+ }
+ 
++// android: the guest's socket handles. A kernel object handle (0xF80000xx) is negative as an int, and the game
++// takes a negative socket as a failed one: sub_8252FC98 (`cmpwi r3,0; blt`) skipped getsockname, sub_8252FD78
++// then dropped the socket (no closesocket either) -- the System Link port-1000 socket at start and QUICK CRUISE's
++// search socket were gone right after bind ("A networking problem occurred", CREATE MATCH stuck). The guest gets
++// the handle less the base: small, positive, and never -1.
++static uint32_t SocketToGuest(uint32_t handle) { return handle - XObject::kHandleBase; }
++static uint32_t SocketFromGuest(uint32_t guest) { return guest + XObject::kHandleBase; }
++
++// The Winsock error for the last failed native socket call. android: errno mapped -- it was always 0, so a
++// non-blocking read with nothing waiting looked to the game like a broken socket instead of WSAEWOULDBLOCK.
++static uint32_t NativeSocketError() {
++#if REX_PLATFORM_WIN32
++  return WSAGetLastError();
++#else
++  switch (errno) {
++    case EAGAIN:
++#if EWOULDBLOCK != EAGAIN
++    case EWOULDBLOCK:
++#endif
++      return 10035;  // WSAEWOULDBLOCK
++    case EINPROGRESS: return 10036;
++    case EALREADY: return 10037;
++    case EMSGSIZE: return 10040;
++    case EADDRINUSE: return 10048;
++    case EADDRNOTAVAIL: return 10049;
++    case ENETDOWN: return 10050;
++    case ENETUNREACH: return 10051;
++    case ECONNABORTED: return 10053;
++    case ECONNRESET: return 10054;
++    case ENOBUFS: return 10055;
++    case EISCONN: return 10056;
++    case ENOTCONN: return 10057;
++    case ETIMEDOUT: return 10060;
++    case ECONNREFUSED: return 10061;
++    case EHOSTUNREACH: return 10065;
++    case EINTR: return 10004;
++    case EBADF: return 10038;  // WSAENOTSOCK
++    default: return 10022;     // WSAEINVAL
++  }
++#endif
++}
++
+ u32 NetDll_WSAGetLastError_entry() {
+   return XThread::GetLastError();
+ }
+@@ -300,6 +362,7 @@ u32 NetDll_WSARecvFrom_entry(u32 caller, u32 socket, ppc_ptr_t<XWSABUF> buffers_
+                              ppc_ptr_t<XSOCKADDR_IN> from_addr,
+                              ppc_ptr_t<XWSAOVERLAPPED> overlapped_ptr,
+                              mapped_void completion_routine_ptr) {
++  NETCALL("WSARecvFrom");
+   if (overlapped_ptr) {
+     // auto evt = REX_KERNEL_OBJECTS()->LookupObject<XEvent>(
+     //    overlapped_ptr->event_handle);
+@@ -320,10 +383,11 @@ u32 NetDll_WSASendTo_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XWSABUF> buf
+                            u32 num_buffers, mapped_u32 num_bytes_sent, u32 flags,
+                            ppc_ptr_t<XSOCKADDR_IN> to_ptr, u32 to_len,
+                            ppc_ptr_t<XWSAOVERLAPPED> overlapped, mapped_void completion_routine) {
++  NETCALL("WSASendTo");
+   assert(!overlapped);
+   assert(!completion_routine);
+ 
+-  auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(socket_handle);
++  auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(SocketFromGuest(socket_handle));
+   if (!socket) {
+     // WSAENOTSOCK
+     XThread::SetLastError(0x2736);
+@@ -355,6 +419,7 @@ u32 NetDll_WSASendTo_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XWSABUF> buf
+ 
+ u32 NetDll_WSAWaitForMultipleEvents_entry(u32 num_events, mapped_u32 events, u32 wait_all,
+                                           u32 timeout, u32 alertable) {
++  NETCALL("WSAWaitForMultipleEvents");
+   if (num_events > 64) {
+     XThread::SetLastError(87);  // ERROR_INVALID_PARAMETER
+     return ~0u;
+@@ -377,12 +442,14 @@ u32 NetDll_WSAWaitForMultipleEvents_entry(u32 num_events, mapped_u32 events, u32
+ }
+ 
+ u32 NetDll_WSACreateEvent_entry() {
++  NETCALL("WSACreateEvent");
+   XEvent* ev = new XEvent(REX_KERNEL_STATE());
+   ev->Initialize(true, false);
+   return ev->handle();
+ }
+ 
+ u32 NetDll_WSACloseEvent_entry(u32 event_handle) {
++  NETCALL("WSACloseEvent");
+   X_STATUS result = REX_KERNEL_OBJECTS()->ReleaseHandle(event_handle);
+   if (XFAILED(result)) {
+     uint32_t error = xboxkrnl::xeRtlNtStatusToDosError(result);
+@@ -393,6 +460,7 @@ u32 NetDll_WSACloseEvent_entry(u32 event_handle) {
+ }
+ 
+ u32 NetDll_WSAResetEvent_entry(u32 event_handle) {
++  NETCALL("WSAResetEvent");
+   X_STATUS result = xboxkrnl::xeNtClearEvent(event_handle);
+   if (XFAILED(result)) {
+     uint32_t error = xboxkrnl::xeRtlNtStatusToDosError(result);
+@@ -403,6 +471,7 @@ u32 NetDll_WSAResetEvent_entry(u32 event_handle) {
+ }
+ 
+ u32 NetDll_WSASetEvent_entry(u32 event_handle) {
++  NETCALL("WSASetEvent");
+   X_STATUS result = xboxkrnl::xeNtSetEvent(event_handle, nullptr);
+   if (XFAILED(result)) {
+     uint32_t error = xboxkrnl::xeRtlNtStatusToDosError(result);
+@@ -435,7 +504,25 @@ struct XnAddrStatus {
+   static const uint32_t XNET_GET_XNADDR_TROUBLESHOOT = 0x00008000;
+ };
+ 
++// android: online (rex/system/mcla_online.h), the title's address is the relay's virtual IP; the MAC, from which the
++// game derives its gamer handle, comes from it so each device has its own.
++template <typename XnAddrPtr>
++static void FillOnlineXnAddr(XnAddrPtr& addr, uint32_t vip) {
++  addr->ina.s_addr = htonl(vip);
++  addr->inaOnline.s_addr = htonl(vip);
++  addr->wPortOnline = 1000;
++  const uint8_t mac[6] = {0x02, 0x4C, 0x41, uint8_t(vip >> 16), uint8_t(vip >> 8), uint8_t(vip)};
++  std::memcpy(addr->abEnet, mac, 6);
++  std::memset(addr->abOnline, 0, 20);
++  std::memcpy(addr->abOnline, mac, 6);
++}
++
+ u32 NetDll_XNetGetTitleXnAddr_entry(u32 caller, ppc_ptr_t<XNADDR> addr_ptr) {
++  NETCALL("XNetGetTitleXnAddr");
++  if (mcla_online::EnsureStarted() && mcla_online::VirtualIp()) {
++    FillOnlineXnAddr(addr_ptr, mcla_online::VirtualIp());
++    return XnAddrStatus::XNET_GET_XNADDR_STATIC | XnAddrStatus::XNET_GET_XNADDR_ETHERNET;
++  }
+   // Just return a loopback address atm.
+   addr_ptr->ina.s_addr = htonl(INADDR_LOOPBACK);
+   addr_ptr->inaOnline.s_addr = 0;
+@@ -460,6 +547,7 @@ u32 NetDll_XNetGetTitleXnAddr_entry(u32 caller, ppc_ptr_t<XNADDR> addr_ptr) {
+ }
+ 
+ u32 NetDll_XNetGetDebugXnAddr_entry(u32 caller, ppc_ptr_t<XNADDR> addr_ptr) {
++  NETCALL("XNetGetDebugXnAddr");
+   addr_ptr.Zero();
+ 
+   // XNET_GET_XNADDR_NONE causes caller to gracefully return.
+@@ -467,12 +555,14 @@ u32 NetDll_XNetGetDebugXnAddr_entry(u32 caller, ppc_ptr_t<XNADDR> addr_ptr) {
+ }
+ 
+ u32 NetDll_XNetXnAddrToMachineId_entry(u32 caller, ppc_ptr_t<XNADDR> addr_ptr, mapped_u32 id_ptr) {
++  NETCALL("XNetXnAddrToMachineId");
+   // Tell the caller we're not signed in to live (non-zero ret)
+   return 1;
+ }
+ 
+ void NetDll_XNetInAddrToString_entry(u32 caller, u32 in_addr, mapped_string string_out,
+                                      u32 string_size) {
++  NETCALL("XNetInAddrToString");
+   rex::string::copy_truncating(string_out, "666.666.666.666", string_size);
+ }
+ 
+@@ -480,6 +570,12 @@ void NetDll_XNetInAddrToString_entry(u32 caller, u32 in_addr, mapped_string stri
+ // subsequent socket calls (like a handle to a XNet address)
+ u32 NetDll_XNetXnAddrToInAddr_entry(u32 caller, ppc_ptr_t<XNADDR> xn_addr, mapped_void xid,
+                                     mapped_void in_addr) {
++  NETCALL("XNetXnAddrToInAddr");
++  // android: online, a peer's address is its virtual IP as it is (rex/system/mcla_online.h)
++  if (mcla_online::Enabled() && xn_addr && in_addr) {
++    std::memcpy(in_addr, &xn_addr->ina, 4);
++    return 0;
++  }
+   return 1;
+ }
+ 
+@@ -487,12 +583,14 @@ u32 NetDll_XNetXnAddrToInAddr_entry(u32 caller, ppc_ptr_t<XNADDR> xn_addr, mappe
+ // FIXME: Arguments may not be correct.
+ u32 NetDll_XNetInAddrToXnAddr_entry(u32 caller, mapped_void in_addr, ppc_ptr_t<XNADDR> xn_addr,
+                                     mapped_void xid) {
++  NETCALL("XNetInAddrToXnAddr");
+   return 1;
+ }
+ 
+ // https://www.google.com/patents/WO2008112448A1?cl=en
+ // Reserves a port for use by system link
+ u32 NetDll_XNetSetSystemLinkPort_entry(u32 caller, u32 port) {
++  NETCALL("XNetSetSystemLinkPort");
+   return 1;
+ }
+ 
+@@ -505,11 +603,55 @@ struct XEthernetStatus {
+   static const uint32_t XNET_ETHERNET_LINK_HALF_DUPLEX = 0x10;
+ };
+ 
++// android: System Link hosts make their session key here; the stubs left r3 as it came in (a pointer), which reads
++// as a failure. A System Link XNKID has its top nibble 0.
++u32 NetDll_XNetCreateKey_entry(u32 caller, mapped_void kid_ptr, mapped_void key_ptr) {
++  NETCALL("XNetCreateKey");
++  static std::mt19937_64 rng{std::random_device{}()};
++  if (kid_ptr) {
++    const uint64_t id = rng();
++    std::memcpy(kid_ptr.host_address(), &id, 8);
++    static_cast<uint8_t*>(kid_ptr.host_address())[0] &= 0x0F;
++  }
++  if (key_ptr) {
++    const uint64_t k0 = rng(), k1 = rng();
++    std::memcpy(key_ptr.host_address(), &k0, 8);
++    std::memcpy(static_cast<uint8_t*>(key_ptr.host_address()) + 8, &k1, 8);
++  }
++  return 0;
++}
++
++u32 NetDll_XNetRegisterKey_entry(u32 caller, mapped_void kid_ptr, mapped_void key_ptr) {
++  NETCALL("XNetRegisterKey");
++  return 0;
++}
++
+ u32 NetDll_XNetGetEthernetLinkStatus_entry(u32 caller) {
++  // android: online, the link is up: the game opens its System Link sockets (rex/system/mcla_online.h)
++  if (mcla_online::Enabled()) {
++    return XEthernetStatus::XNET_ETHERNET_LINK_ACTIVE | XEthernetStatus::XNET_ETHERNET_LINK_100MBPS |
++           XEthernetStatus::XNET_ETHERNET_LINK_FULL_DUPLEX;
++  }
+   return 0;
+ }
+ 
++// android: online, a server's address is the one given (System Link peers are reached by virtual IP directly)
++u32 NetDll_XNetServerToInAddr_entry(u32 caller, u32 ina, u32 service_id, mapped_u32 pina) {
++  NETCALL("XNetServerToInAddr");
++  if (!pina) {
++    return X_STATUS_INVALID_PARAMETER;
++  }
++  *pina = ina;
++  return 0;
++}
++
++// android: online, every peer counts as connected (the relay carries the traffic); offline, idle as before
++u32 NetDll_XNetGetConnectStatus_entry(u32 caller, u32 ina) {
++  return mcla_online::Enabled() ? 2 /* XNET_CONNECT_STATUS_CONNECTED */ : 0;
++}
++
+ u32 NetDll_XNetDnsLookup_entry(u32 caller, mapped_string host, u32 event_handle, mapped_u32 pdns) {
++  NETCALL("XNetDnsLookup");
+   // TODO(gibbed): actually implement this
+   if (pdns) {
+     auto dns_guest = REX_KERNEL_MEMORY()->SystemHeapAlloc(sizeof(XNDNS));
+@@ -526,6 +668,7 @@ u32 NetDll_XNetDnsLookup_entry(u32 caller, mapped_string host, u32 event_handle,
+ }
+ 
+ u32 NetDll_XNetDnsRelease_entry(u32 caller, ppc_ptr_t<XNDNS> dns) {
++  NETCALL("XNetDnsRelease");
+   if (!dns) {
+     return X_STATUS_INVALID_PARAMETER;
+   }
+@@ -534,6 +677,7 @@ u32 NetDll_XNetDnsRelease_entry(u32 caller, ppc_ptr_t<XNDNS> dns) {
+ }
+ 
+ u32 NetDll_XNetQosServiceLookup_entry(u32 caller, u32 flags, u32 event_handle, mapped_u32 pqos) {
++  NETCALL("XNetQosServiceLookup");
+   // Set pqos as some games will try accessing it despite non-successful result
+   if (pqos) {
+     auto qos_guest = REX_KERNEL_MEMORY()->SystemHeapAlloc(sizeof(XNQOS));
+@@ -549,7 +693,48 @@ u32 NetDll_XNetQosServiceLookup_entry(u32 caller, u32 flags, u32 event_handle, m
+   return 0;
+ }
+ 
++// android: a System Link search QoS-probes the hosts that answered it (sub_824FD178 collects the
++// rlMsgSearchResponse answers, then this). The stub left r3 as it came in and never wrote *ppxnqos, so every host
++// found was dropped: the search sent its five requests, got five answers, gave up and made its own session. Each
++// target is reported reached at once (the relay carries the traffic, so there is nothing to measure), without the
++// host's XNetQosListen data.
++u32 NetDll_XNetQosLookup_entry(u32 caller, u32 cxna, u32 apxna, u32 apxnkid, u32 apxnkey, u32 cina, u32 aina,
++                               u32 adw_service_id, u32 probes, u32 bits_per_sec, u32 flags, u32 event_handle,
++                               mapped_u32 pqos) {
++  NETCALL("XNetQosLookup");
++  const uint32_t n = cxna + cina;
++  const uint32_t size = uint32_t(sizeof(XNQOS) + sizeof(XNQOSINFO) * (n ? n - 1 : 0));
++  if (pqos) {
++    auto qos_guest = REX_KERNEL_MEMORY()->SystemHeapAlloc(size);
++    auto qos = REX_KERNEL_MEMORY()->TranslateVirtual<XNQOS*>(qos_guest);
++    std::memset(qos, 0, size);
++    qos->count = n;
++    qos->count_pending = 0;
++    for (uint32_t i = 0; i < n; ++i) {
++      XNQOSINFO& info = qos->info[i];
++      info.flags = 0x01 | 0x02;  // XNET_XNQOSINFO_COMPLETE | XNET_XNQOSINFO_TARGET_CONTACTED
++      info.probes_xmit = uint16_t(probes ? probes : 1);
++      info.probes_recv = uint16_t(probes ? probes : 1);
++      info.rtt_min_in_msecs = 10;
++      info.rtt_med_in_msecs = 10;
++      info.up_bits_per_sec = 10000000;
++      info.down_bits_per_sec = 10000000;
++    }
++    *pqos = qos_guest;
++  }
++  if (event_handle) {
++    auto ev = REX_KERNEL_OBJECTS()->LookupObject<XEvent>(event_handle);
++    if (ev) ev->Set(0, false);
++  }
++  if (REXCVAR_GET(mcla_net_trace)) {
++    REXKRNL_INFO("[netcall] XNetQosLookup: {} XNADDR + {} IN_ADDR targets reported reached (probes {}, flags {:#x})",
++                 cxna, cina, probes, flags);
++  }
++  return 0;
++}
++
+ u32 NetDll_XNetQosRelease_entry(u32 caller, ppc_ptr_t<XNQOS> qos) {
++  NETCALL("XNetQosRelease");
+   if (!qos) {
+     return X_STATUS_INVALID_PARAMETER;
+   }
+@@ -559,10 +744,14 @@ u32 NetDll_XNetQosRelease_entry(u32 caller, ppc_ptr_t<XNQOS> qos) {
+ 
+ u32 NetDll_XNetQosListen_entry(u32 caller, mapped_void id, mapped_void data, u32 data_size, u32 r7,
+                                u32 flags) {
+-  return X_ERROR_FUNCTION_FAILED;
++  NETCALL("XNetQosListen");
++  // android: a System Link host announces its session here right after creating it; the failure made CREATE MATCH
++  // end in "a networking problem occurred". Nothing listens for QoS probes, so success is all there is to give.
++  return 0;
+ }
+ 
+ u32 NetDll_inet_addr_entry(mapped_string addr_ptr) {
++  NETCALL("inet_addr");
+   if (!addr_ptr) {
+     return -1;
+   }
+@@ -579,6 +768,7 @@ u32 NetDll_inet_addr_entry(mapped_string addr_ptr) {
+ }
+ 
+ u32 NetDll_socket_entry(u32 caller, u32 af, u32 type, u32 protocol) {
++  NETCALL("socket");
+   XSocket* socket = new XSocket(REX_KERNEL_STATE());
+   X_STATUS result =
+       socket->Initialize(XSocket::AddressFamily((uint32_t)af), XSocket::Type((uint32_t)type),
+@@ -592,11 +782,12 @@ u32 NetDll_socket_entry(u32 caller, u32 af, u32 type, u32 protocol) {
+     return -1;
+   }
+ 
+-  return socket->handle();
++  return SocketToGuest(socket->handle());
+ }
+ 
+ u32 NetDll_closesocket_entry(u32 caller, u32 socket_handle) {
+-  auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(socket_handle);
++  NETCALL("closesocket");
++  auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(SocketFromGuest(socket_handle));
+   if (!socket) {
+     // WSAENOTSOCK
+     XThread::SetLastError(0x2736);
+@@ -611,7 +802,8 @@ u32 NetDll_closesocket_entry(u32 caller, u32 socket_handle) {
+ }
+ 
+ i32 NetDll_shutdown_entry(u32 caller, u32 socket_handle, i32 how) {
+-  auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(socket_handle);
++  NETCALL("shutdown");
++  auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(SocketFromGuest(socket_handle));
+   if (!socket) {
+     // WSAENOTSOCK
+     XThread::SetLastError(0x2736);
+@@ -620,19 +812,15 @@ i32 NetDll_shutdown_entry(u32 caller, u32 socket_handle, i32 how) {
+ 
+   auto ret = socket->Shutdown(how);
+   if (ret == -1) {
+-#if REX_PLATFORM_WIN32
+-    uint32_t error_code = WSAGetLastError();
+-    XThread::SetLastError(error_code);
+-#else
+-    XThread::SetLastError(0x0);
+-#endif
++    XThread::SetLastError(NativeSocketError());
+   }
+   return ret;
+ }
+ 
+ u32 NetDll_setsockopt_entry(u32 caller, u32 socket_handle, u32 level, u32 optname,
+                             mapped_void optval_ptr, u32 optlen) {
+-  auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(socket_handle);
++  NETCALL("setsockopt");
++  auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(SocketFromGuest(socket_handle));
+   if (!socket) {
+     // WSAENOTSOCK
+     XThread::SetLastError(0x2736);
+@@ -644,7 +832,8 @@ u32 NetDll_setsockopt_entry(u32 caller, u32 socket_handle, u32 level, u32 optnam
+ }
+ 
+ u32 NetDll_ioctlsocket_entry(u32 caller, u32 socket_handle, u32 cmd, mapped_void arg_ptr) {
+-  auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(socket_handle);
++  NETCALL("ioctlsocket");
++  auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(SocketFromGuest(socket_handle));
+   if (!socket) {
+     // WSAENOTSOCK
+     XThread::SetLastError(0x2736);
+@@ -662,7 +851,8 @@ u32 NetDll_ioctlsocket_entry(u32 caller, u32 socket_handle, u32 cmd, mapped_void
+ }
+ 
+ u32 NetDll_bind_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_IN> name, u32 namelen) {
+-  auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(socket_handle);
++  NETCALL("bind");
++  auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(SocketFromGuest(socket_handle));
+   if (!socket) {
+     // WSAENOTSOCK
+     XThread::SetLastError(0x2736);
+@@ -680,7 +870,8 @@ u32 NetDll_bind_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_IN> nam
+ }
+ 
+ u32 NetDll_connect_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR> name, u32 namelen) {
+-  auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(socket_handle);
++  NETCALL("connect");
++  auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(SocketFromGuest(socket_handle));
+   if (!socket) {
+     // WSAENOTSOCK
+     XThread::SetLastError(0x2736);
+@@ -698,7 +889,8 @@ u32 NetDll_connect_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR> nam
+ }
+ 
+ u32 NetDll_listen_entry(u32 caller, u32 socket_handle, i32 backlog) {
+-  auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(socket_handle);
++  NETCALL("listen");
++  auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(SocketFromGuest(socket_handle));
+   if (!socket) {
+     // WSAENOTSOCK
+     XThread::SetLastError(0x2736);
+@@ -716,13 +908,14 @@ u32 NetDll_listen_entry(u32 caller, u32 socket_handle, i32 backlog) {
+ 
+ u32 NetDll_accept_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR> addr_ptr,
+                         mapped_u32 addrlen_ptr) {
++  NETCALL("accept");
+   if (!addr_ptr) {
+     // WSAEFAULT
+     XThread::SetLastError(0x271E);
+     return -1;
+   }
+ 
+-  auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(socket_handle);
++  auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(SocketFromGuest(socket_handle));
+   if (!socket) {
+     // WSAENOTSOCK
+     XThread::SetLastError(0x2736);
+@@ -737,7 +930,7 @@ u32 NetDll_accept_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR> addr
+     std::memcpy(addr_ptr->sa_data, native_addr.sa_data, *addrlen_ptr - 2);
+     *addrlen_ptr = native_len;
+ 
+-    return new_socket->handle();
++    return SocketToGuest(new_socket->handle());
+   } else {
+     return -1;
+   }
+@@ -762,7 +955,7 @@ struct host_set {
+         break;
+       }
+       // Convert from Xenia -> native
+-      auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(socket_handle);
++      auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(SocketFromGuest(socket_handle));
+       assert_not_null(socket);
+       this->sockets[i] = socket;
+     }
+@@ -772,7 +965,7 @@ struct host_set {
+     guest_set->fd_count = 0;
+     for (uint32_t i = 0; i < this->count; ++i) {
+       auto socket = this->sockets[i];
+-      guest_set->fd_array[guest_set->fd_count++] = socket->handle();
++      guest_set->fd_array[guest_set->fd_count++] = SocketToGuest(socket->handle());
+     }
+   }
+ 
+@@ -845,19 +1038,23 @@ i32 NetDll_select_entry(i32 caller, i32 nfds, ppc_ptr_t<x_fd_set> readfds,
+ }
+ 
+ u32 NetDll_recv_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 buf_len, u32 flags) {
+-  auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(socket_handle);
++  auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(SocketFromGuest(socket_handle));
+   if (!socket) {
+     // WSAENOTSOCK
+     XThread::SetLastError(0x2736);
+     return -1;
+   }
+ 
+-  return socket->Recv(buf_ptr, buf_len, flags);
++  int ret = socket->Recv(buf_ptr, buf_len, flags);
++  if (ret == -1) {
++    XThread::SetLastError(NativeSocketError());
++  }
++  return ret;
+ }
+ 
+ u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 buf_len,
+                           u32 flags, ppc_ptr_t<XSOCKADDR_IN> from_ptr, mapped_u32 fromlen_ptr) {
+-  auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(socket_handle);
++  auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(SocketFromGuest(socket_handle));
+   if (!socket) {
+     // WSAENOTSOCK
+     XThread::SetLastError(0x2736);
+@@ -883,32 +1080,32 @@ u32 NetDll_recvfrom_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u3
+   }
+ 
+   if (ret == -1) {
+-// TODO: Better way of getting the error code
+-#if REX_PLATFORM_WIN32
+-    uint32_t error_code = WSAGetLastError();
+-    XThread::SetLastError(error_code);
+-#else
+-    XThread::SetLastError(0x0);
+-#endif
++    XThread::SetLastError(NativeSocketError());
+   }
+ 
+   return ret;
+ }
+ 
+ u32 NetDll_send_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 buf_len, u32 flags) {
+-  auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(socket_handle);
++  NETCALL("send");
++  auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(SocketFromGuest(socket_handle));
+   if (!socket) {
+     // WSAENOTSOCK
+     XThread::SetLastError(0x2736);
+     return -1;
+   }
+ 
+-  return socket->Send(buf_ptr, buf_len, flags);
++  int ret = socket->Send(buf_ptr, buf_len, flags);
++  if (ret == -1) {
++    XThread::SetLastError(NativeSocketError());
++  }
++  return ret;
+ }
+ 
+ u32 NetDll_sendto_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32 buf_len, u32 flags,
+                         ppc_ptr_t<XSOCKADDR_IN> to_ptr, u32 to_len) {
+-  auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(socket_handle);
++  NETCALL("sendto");
++  auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(SocketFromGuest(socket_handle));
+   if (!socket) {
+     // WSAENOTSOCK
+     XThread::SetLastError(0x2736);
+@@ -916,7 +1113,11 @@ u32 NetDll_sendto_entry(u32 caller, u32 socket_handle, mapped_void buf_ptr, u32
+   }
+ 
+   N_XSOCKADDR_IN native_to(to_ptr);
+-  return socket->SendTo(buf_ptr, buf_len, flags, &native_to, to_len);
++  int ret = socket->SendTo(buf_ptr, buf_len, flags, &native_to, to_len);
++  if (ret == -1) {
++    XThread::SetLastError(NativeSocketError());
++  }
++  return ret;
+ }
+ 
+ u32 NetDll___WSAFDIsSet_entry(u32 socket_handle, ppc_ptr_t<x_fd_set> fd_set) {
+@@ -929,6 +1130,28 @@ u32 NetDll___WSAFDIsSet_entry(u32 socket_handle, ppc_ptr_t<x_fd_set> fd_set) {
+   return 0;
+ }
+ 
++// android: a relayed socket's own address is the virtual IP and the port the guest bound
++// (rex/system/mcla_online.h); others as the stub did before (nothing written).
++u32 NetDll_getsockname_entry(u32 caller, u32 socket_handle, ppc_ptr_t<XSOCKADDR_IN> name,
++                             mapped_u32 namelen) {
++  NETCALL("getsockname");
++  auto socket = REX_KERNEL_OBJECTS()->LookupObject<XSocket>(SocketFromGuest(socket_handle));
++  if (!socket) {
++    XThread::SetLastError(0x2736);  // WSAENOTSOCK
++    return -1;
++  }
++  if (socket->relayed() && name) {
++    name->sin_family = 2;
++    name->sin_port = socket->bound_port();
++    name->sin_addr = mcla_online::VirtualIp();
++    std::memset(name->x_sin_zero, 0, sizeof(name->x_sin_zero));
++    if (namelen) {
++      *namelen = 16;
++    }
++  }
++  return 0;
++}
++
+ void NetDll_WSASetLastError_entry(u32 error_code) {
+   XThread::SetLastError(error_code);
+ }
+@@ -1031,24 +1254,24 @@ REX_EXPORT_STUB(__imp__NetDll_XHttpShutdown);
+ REX_EXPORT_STUB(__imp__NetDll_XHttpStartup);
+ REX_EXPORT_STUB(__imp__NetDll_XHttpWriteData);
+ REX_EXPORT_STUB(__imp__NetDll_XNetConnect);
+-REX_EXPORT_STUB(__imp__NetDll_XNetCreateKey);
++REX_EXPORT(__imp__NetDll_XNetCreateKey, rex::kernel::xam::NetDll_XNetCreateKey_entry)
+ REX_EXPORT_STUB(__imp__NetDll_XNetDnsReverseLookup);
+ REX_EXPORT_STUB(__imp__NetDll_XNetDnsReverseRelease);
+ REX_EXPORT_STUB(__imp__NetDll_XNetGetBroadcastVersionStatus);
+-REX_EXPORT_STUB(__imp__NetDll_XNetGetConnectStatus);
++REX_EXPORT(__imp__NetDll_XNetGetConnectStatus, rex::kernel::xam::NetDll_XNetGetConnectStatus_entry)
+ REX_EXPORT_STUB(__imp__NetDll_XNetGetSystemLinkPort);
+ REX_EXPORT_STUB(__imp__NetDll_XNetGetXnAddrPlatform);
+ REX_EXPORT_STUB(__imp__NetDll_XNetInAddrToServer);
+ REX_EXPORT_STUB(__imp__NetDll_XNetQosGetListenStats);
+-REX_EXPORT_STUB(__imp__NetDll_XNetQosLookup);
+-REX_EXPORT_STUB(__imp__NetDll_XNetRegisterKey);
+-REX_EXPORT_STUB(__imp__NetDll_XNetReplaceKey);
+-REX_EXPORT_STUB(__imp__NetDll_XNetServerToInAddr);
++REX_EXPORT(__imp__NetDll_XNetQosLookup, rex::kernel::xam::NetDll_XNetQosLookup_entry)
++REX_EXPORT(__imp__NetDll_XNetRegisterKey, rex::kernel::xam::NetDll_XNetRegisterKey_entry)
++REX_EXPORT_STUB_RETURN(__imp__NetDll_XNetReplaceKey, 0);
++REX_EXPORT(__imp__NetDll_XNetServerToInAddr, rex::kernel::xam::NetDll_XNetServerToInAddr_entry)
+ REX_EXPORT_STUB(__imp__NetDll_XNetSetOpt);
+ REX_EXPORT_STUB(__imp__NetDll_XNetStartupEx);
+ REX_EXPORT_STUB(__imp__NetDll_XNetTsAddrToInAddr);
+ REX_EXPORT_STUB(__imp__NetDll_XNetUnregisterInAddr);
+-REX_EXPORT_STUB(__imp__NetDll_XNetUnregisterKey);
++REX_EXPORT_STUB_RETURN(__imp__NetDll_XNetUnregisterKey, 0);
+ REX_EXPORT_STUB(__imp__NetDll_XmlDownloadContinue);
+ REX_EXPORT_STUB(__imp__NetDll_XmlDownloadGetParseTime);
+ REX_EXPORT_STUB(__imp__NetDll_XmlDownloadGetReceivedDataSize);
+@@ -1098,5 +1321,5 @@ REX_EXPORT_STUB(__imp__NetDll_XnpToolSetCallbacks);
+ REX_EXPORT_STUB(__imp__NetDll_XnpUnregisterKeyForCallerType);
+ REX_EXPORT_STUB(__imp__NetDll_XnpUpdateConfigParams);
+ REX_EXPORT_STUB(__imp__NetDll_getpeername);
+-REX_EXPORT_STUB(__imp__NetDll_getsockname);
++REX_EXPORT(__imp__NetDll_getsockname, rex::kernel::xam::NetDll_getsockname_entry)
+ REX_EXPORT_STUB(__imp__NetDll_getsockopt);
+diff --git a/src/kernel/xam/xam_user.cpp b/src/kernel/xam/xam_user.cpp
+index 8778066..117cc35 100644
+--- a/src/kernel/xam/xam_user.cpp
++++ b/src/kernel/xam/xam_user.cpp
+@@ -21,6 +21,7 @@
+ #include <rex/hook.h>
+ #include <rex/types.h>
+ #include <rex/string.h>
++#include <rex/system/mcla_online.h>
+ #include <rex/system/kernel_state.h>
+ #include <rex/system/xam/user_profile.h>
+ #include <rex/system/xenumerator.h>
+@@ -50,11 +51,11 @@ i32 XamUserGetXUID_entry(u32 user_index, u32 type_mask, mapped_u64 xuid_ptr) {
+       auto type = user_profile->type() & type_mask;
+       if (type & (2 | 4)) {
+         // maybe online profile?
+-        xuid = user_profile->xuid();
++        xuid = rex::system::mcla_online::GuestXuid(user_profile->xuid());  // android
+         result = X_E_SUCCESS;
+       } else if (type & 1) {
+         // maybe offline profile?
+-        xuid = user_profile->xuid();
++        xuid = rex::system::mcla_online::GuestXuid(user_profile->xuid());  // android
+         result = X_E_SUCCESS;
+       }
+     }
+@@ -97,7 +98,7 @@ i32 XamUserGetSigninInfo_entry(u32 user_index, u32 flags, ppc_ptr_t<X_USER_SIGNI
+   }
+ 
+   const auto& user_profile = REX_KERNEL_STATE()->user_profile();
+-  info->xuid = user_profile->xuid();
++  info->xuid = rex::system::mcla_online::GuestXuid(user_profile->xuid());  // android
+   info->signin_state = user_profile->signin_state();
+   rex::string::copy_truncating(info->name, user_profile->name(), rex::countof(info->name));
+   return X_E_SUCCESS;
+@@ -156,7 +157,8 @@ uint32_t XamUserReadProfileSettingsEx(uint32_t title_id, uint32_t user_index, ui
+     assert_not_null(xuids);
+     // TODO(gibbed): allow proper lookup of arbitrary XUIDs
+     const auto& user_profile = REX_KERNEL_STATE()->user_profile();
+-    assert_true(static_cast<uint64_t>(xuids[0]) == user_profile->xuid());
++    assert_true(static_cast<uint64_t>(xuids[0]) == user_profile->xuid() ||
++                static_cast<uint64_t>(xuids[0]) == rex::system::mcla_online::GuestXuid(user_profile->xuid()));  // android
+     // TODO(gibbed): we assert here, but in case a title passes xuid_count > 1
+     // until it's implemented for release builds...
+     xuid_count = 1;
+@@ -264,7 +266,7 @@ uint32_t XamUserReadProfileSettingsEx(uint32_t title_id, uint32_t user_index, ui
+     std::memset(out_setting, 0, sizeof(X_USER_PROFILE_SETTING));
+     out_setting->from = !setting || !setting->is_set ? 0 : setting->is_title_specific() ? 2 : 1;
+     if (xuids) {
+-      out_setting->xuid = user_profile->xuid();
++      out_setting->xuid = rex::system::mcla_online::GuestXuid(user_profile->xuid());  // android
+     } else {
+       out_setting->user_index = static_cast<uint32_t>(user_index);
+     }
+diff --git a/src/system/CMakeLists.txt b/src/system/CMakeLists.txt
+index fc46d86..5d7498f 100644
+--- a/src/system/CMakeLists.txt
++++ b/src/system/CMakeLists.txt
+@@ -17,6 +17,7 @@ set(REXSYSTEM_SOURCES
+     xnotifylistener.cpp
+     xenumerator.cpp
+     xsocket.cpp
++    mcla_online.cpp  # android: LARecomp's online client
+     xsymboliclink.cpp
+     xobject.cpp
+     xmodule.cpp
+@@ -49,6 +50,11 @@ set(REXSYSTEM_SOURCES
+ )
+ 
+ add_library(rexruntime SHARED ${REXSYSTEM_SOURCES})
++# macos: @available's runtime check, which a Linux-hosted cross build has no compiler-rt for
++if(APPLE AND CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")
++    target_sources(rexruntime PRIVATE apple_platform_version.c)
++    set_source_files_properties(apple_platform_version.c PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
++endif()
+ add_library(rex::runtime ALIAS rexruntime)
+ add_library(rex::system ALIAS rexruntime)
+ add_library(rex::kernel ALIAS rexruntime)
+diff --git a/src/system/apple_platform_version.c b/src/system/apple_platform_version.c
+new file mode 100644
+index 0000000..d13fc78
+--- /dev/null
++++ b/src/system/apple_platform_version.c
+@@ -0,0 +1,36 @@
++// macos: __isPlatformVersionAtLeast, what Objective-C @available compiles to. Apple's clang takes it from
++// compiler-rt (libclang_rt.osx.a); a cross build from Linux has no Darwin compiler-rt, so it lives here.
++// Only macOS (platform 1) is answered from the running system; anything else is taken as available.
++
++#if defined(__APPLE__)
++
++#include <stdint.h>
++#include <stdio.h>
++#include <sys/sysctl.h>
++
++__attribute__((visibility("default"))) int32_t __isPlatformVersionAtLeast(uint32_t platform, uint32_t major,
++                                                                          uint32_t minor, uint32_t subminor) {
++  static int32_t sys_major = -1, sys_minor = 0, sys_sub = 0;
++  if (sys_major < 0) {
++    char version[32] = {0};
++    size_t size = sizeof(version);
++    int a = 0, b = 0, c = 0;
++    if (sysctlbyname("kern.osproductversion", version, &size, NULL, 0) == 0) {
++      sscanf(version, "%d.%d.%d", &a, &b, &c);
++    }
++    sys_minor = b;
++    sys_sub = c;
++    sys_major = a;
++  }
++  if (platform != 1 || sys_major <= 0) return 1;
++  if ((uint32_t)sys_major != major) return (uint32_t)sys_major > major;
++  if ((uint32_t)sys_minor != minor) return (uint32_t)sys_minor > minor;
++  return (uint32_t)sys_sub >= subminor;
++}
++
++__attribute__((visibility("default"))) int32_t __isOSVersionAtLeast(int32_t major, int32_t minor,
++                                                                    int32_t subminor) {
++  return __isPlatformVersionAtLeast(1, (uint32_t)major, (uint32_t)minor, (uint32_t)subminor);
++}
++
++#endif
 diff --git a/src/system/gpu_plugin_loader.cpp b/src/system/gpu_plugin_loader.cpp
 index 754fa13..280a68b 100644
 --- a/src/system/gpu_plugin_loader.cpp
@@ -2729,6 +3948,574 @@ index 754fa13..280a68b 100644
      REXSYS_ERROR(
          "GPU plugin '{}' not found at {}. Stage it next to the executable "
          "(GPU_PLUGINS {} in rexglue_configure_target).",
+diff --git a/src/system/mcla_online.cpp b/src/system/mcla_online.cpp
+new file mode 100644
+index 0000000..8b7a4e6
+--- /dev/null
++++ b/src/system/mcla_online.cpp
+@@ -0,0 +1,441 @@
++// android: LARecomp's online client (System Link through LARecomp's relay). See rex/system/mcla_online.h.
++
++#include <rex/system/mcla_online.h>
++
++#include <rex/cvar.h>
++#include <rex/logging.h>
++#include <rex/platform.h>
++
++REXCVAR_DEFINE_BOOL(mcla_online_enable, false, "MCLA/Multiplayer",
++                    "Online play: System Link across devices through a LARecomp relay "
++                    "(mcla_online_server). Takes effect when the game opens its sockets.");
++REXCVAR_DEFINE_STRING(mcla_online_server, "", "MCLA/Multiplayer",
++                      "The relay's address (host or host:port). Empty or auto: a relay on the local network, "
++                      "or this device becomes one when none answers.");
++REXCVAR_DEFINE_INT32(mcla_online_port, 31000, "MCLA/Multiplayer", "The relay's UDP port.");
++REXCVAR_DEFINE_INT32(mcla_online_connect_timeout_ms, 3000, "MCLA/Multiplayer",
++                     "How long the first connection to the relay may take before online switches off.");
++
++#if REX_PLATFORM_WIN32
++
++namespace rex::system::mcla_online {
++bool Enabled() { return false; }
++bool EnsureStarted() { return false; }
++uint32_t VirtualIp() { return 0; }
++uint64_t GuestXuid(uint64_t profile_xuid) { return profile_xuid; }
++void RegisterSocket(uint16_t, uint16_t) {}
++void UnregisterSocket(uint16_t) {}
++int Send(uint16_t, uint32_t, uint16_t, const uint8_t*, uint32_t) { return -1; }
++bool Remote(uint16_t, uint32_t*, uint16_t*) { return false; }
++bool ServerEndpoint(char*, size_t, uint16_t*) { return false; }
++void SetRelayStarter(RelayStarter) {}
++}  // namespace rex::system::mcla_online
++
++#else
++
++#include <arpa/inet.h>
++#include <fcntl.h>
++#include <netdb.h>
++#include <netinet/in.h>
++#include <poll.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++#include <atomic>
++#include <chrono>
++#include <condition_variable>
++#include <cstdio>
++#include <cstring>
++#include <map>
++#include <mutex>
++#include <random>
++#include <string>
++#include <thread>
++
++#include "mcla_online_protocol.h"
++
++namespace rex::system::mcla_online {
++
++namespace {
++
++using namespace larecomp::net;
++using Clock = std::chrono::steady_clock;
++
++constexpr int kHeartbeatMs = 5000;
++
++struct Proxy {  // a loopback socket standing for one remote (virtual IP, port)
++  int fd = -1;
++  uint16_t local_port = 0;  // host order
++};
++
++std::mutex g_mutex;
++std::condition_variable g_cv;
++std::atomic<int> g_state{0};  // 0 not started, 1 connecting, 2 connected, -1 failed (until the cvar flips again)
++std::atomic<uint32_t> g_vip{0};
++int g_control = -1;
++sockaddr_in g_server{};
++uint64_t g_session_id = 0;
++std::map<uint16_t, uint16_t> g_sockets;               // guest port -> native loopback port
++std::map<uint64_t, Proxy> g_proxies;                  // (vip << 16 | port) -> proxy
++std::map<uint16_t, std::pair<uint32_t, uint16_t>> g_proxy_remote;  // proxy loopback port -> (vip, port)
++std::atomic<RelayStarter> g_starter{nullptr};
++std::thread g_thread;
++
++void FillHeader(MsgHeader& h, MsgType type) {
++  h.magic = kMagic;
++  h.version = kProtocolVersion;
++  h.type = static_cast<uint8_t>(type);
++}
++
++void FillSession(SessionInfo& s) {
++  std::memset(&s, 0, sizeof(s));
++  s.session_id = g_session_id;
++  s.virtual_ip = g_vip.load();
++  s.host_port = 1000;
++  s.max_players = 8;
++  // The profile's gamertag (profile_name), else a name made from the session id.
++  const std::string profile = rex::cvar::GetFlagByName("profile_name");
++  if (!profile.empty()) {
++    std::snprintf(s.gamertag, sizeof(s.gamertag), "%s", profile.c_str());
++  } else {
++    std::snprintf(s.gamertag, sizeof(s.gamertag), "Android%04X",
++                  static_cast<unsigned>(g_session_id & 0xFFFF));
++  }
++  std::snprintf(s.name, sizeof(s.name), "%s", s.gamertag);
++}
++
++void SendRegister(MsgType type) {
++  RegisterMsg m{};
++  FillHeader(m.hdr, type);
++  FillSession(m.session);
++  sendto(g_control, &m, sizeof(m), 0, reinterpret_cast<sockaddr*>(&g_server), sizeof(g_server));
++}
++
++bool Resolve(const std::string& host, uint16_t port, sockaddr_in* out) {
++  addrinfo hints{};
++  hints.ai_family = AF_INET;
++  hints.ai_socktype = SOCK_DGRAM;
++  addrinfo* res = nullptr;
++  if (getaddrinfo(host.c_str(), nullptr, &hints, &res) != 0 || !res) return false;
++  *out = *reinterpret_cast<sockaddr_in*>(res->ai_addr);
++  out->sin_port = htons(port);
++  freeaddrinfo(res);
++  return true;
++}
++
++// A relay on the local network: broadcast the question, take the first answer ("LARECOMP_RELAY! <port>").
++std::atomic<bool> g_discover_blocked{false};
++
++bool Discover(sockaddr_in* out) {
++  int fd = socket(AF_INET, SOCK_DGRAM, 0);
++  if (fd < 0) return false;
++  int on = 1;
++  setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &on, sizeof(on));
++  sockaddr_in to{};
++  to.sin_family = AF_INET;
++  to.sin_port = htons(kDiscoveryPort);
++  to.sin_addr.s_addr = htonl(INADDR_BROADCAST);
++  bool found = false;
++  int sent = 0;
++  for (int attempt = 0; attempt < 3 && !found; ++attempt) {
++    if (sendto(fd, kDiscoveryAsk, sizeof(kDiscoveryAsk) - 1, 0, reinterpret_cast<sockaddr*>(&to), sizeof(to)) >= 0)
++      ++sent;
++    pollfd p{fd, POLLIN, 0};
++    while (!found && poll(&p, 1, 300) > 0) {
++      char buf[64] = {};
++      sockaddr_in from{};
++      socklen_t len = sizeof(from);
++      const int n = recvfrom(fd, buf, sizeof(buf) - 1, 0, reinterpret_cast<sockaddr*>(&from), &len);
++      if (n > int(sizeof(kDiscoveryAnswer) - 1) &&
++          std::memcmp(buf, kDiscoveryAnswer, sizeof(kDiscoveryAnswer) - 1) == 0) {
++        const int port = std::atoi(buf + sizeof(kDiscoveryAnswer) - 1);
++        *out = from;
++        out->sin_port = htons(static_cast<uint16_t>(port > 0 && port < 65536 ? port : 31000));
++        found = true;
++      }
++    }
++  }
++  close(fd);
++  // macos: with Local Network access not (yet) allowed every broadcast fails; that is not "no relay here" --
++  // starting one would leave this Mac alone on its own relay.
++  g_discover_blocked.store(sent == 0);
++  return found;
++}
++
++// The loopback socket standing for (vip, port): created on first use.
++Proxy* ProxyFor(uint32_t vip, uint16_t port) {
++  const uint64_t key = (uint64_t(vip) << 16) | port;
++  auto it = g_proxies.find(key);
++  if (it != g_proxies.end()) return &it->second;
++  Proxy p;
++  p.fd = socket(AF_INET, SOCK_DGRAM, 0);
++  if (p.fd < 0) return nullptr;
++  sockaddr_in a{};
++  a.sin_family = AF_INET;
++  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++  socklen_t len = sizeof(a);
++  if (bind(p.fd, reinterpret_cast<sockaddr*>(&a), sizeof(a)) != 0 ||
++      getsockname(p.fd, reinterpret_cast<sockaddr*>(&a), &len) != 0) {
++    close(p.fd);
++    return nullptr;
++  }
++  p.local_port = ntohs(a.sin_port);
++  g_proxy_remote[p.local_port] = {vip, port};
++  return &(g_proxies[key] = p);
++}
++
++// What a relayed datagram carries ahead of the game's bytes: the guest's destination and source ports (host
++// order). The relay's own port field is the destination port, as upstream's relay expects (1001 = System Link
++// discovery, rooms); the source port rides here so a reply goes back to the socket that sent. Both ends are this
++// client; the relay forwards the payload as it is.
++constexpr uint16_t kDiscoveryPortRelay = 1001;  // relay_server.cpp kDiscoveryPort
++
++struct PortPrefix {
++  uint16_t dst_port;
++  uint16_t src_port;
++};
++
++// A payload for (dst_port) on this device, from (vip, src_port): into the guest socket bound to dst_port, sent from
++// the loopback proxy standing for the remote.
++void DeliverTo(uint32_t vip, uint16_t dst_port, uint16_t src_port, const uint8_t* data, uint32_t len) {
++  std::lock_guard<std::mutex> lock(g_mutex);
++  auto s = g_sockets.find(dst_port);
++  if (s == g_sockets.end()) return;  // no guest socket on that port (yet)
++  Proxy* p = ProxyFor(vip, src_port);
++  if (!p) return;
++  sockaddr_in to{};
++  to.sin_family = AF_INET;
++  to.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++  to.sin_port = htons(s->second);
++  sendto(p->fd, data, len, 0, reinterpret_cast<sockaddr*>(&to), sizeof(to));
++}
++
++void Deliver(const RelayMsg* m, const uint8_t* inner) {
++  if (m->inner_len < sizeof(PortPrefix)) return;
++  PortPrefix pp;
++  std::memcpy(&pp, inner, sizeof(pp));
++  DeliverTo(m->addr, pp.dst_port, pp.src_port, inner + sizeof(pp), m->inner_len - sizeof(pp));
++}
++
++void ClientMain() {
++  uint8_t buf[2048];
++  auto next_heartbeat = Clock::now() + std::chrono::milliseconds(kHeartbeatMs);
++  for (;;) {
++    pollfd p{g_control, POLLIN, 0};
++    if (poll(&p, 1, 200) > 0) {
++      sockaddr_in from{};
++      socklen_t len = sizeof(from);
++      const int n = recvfrom(g_control, buf, sizeof(buf), 0, reinterpret_cast<sockaddr*>(&from), &len);
++      if (n >= int(sizeof(MsgHeader))) {
++        auto* h = reinterpret_cast<MsgHeader*>(buf);
++        if (h->magic == kMagic && h->version == kProtocolVersion) {
++          switch (static_cast<MsgType>(h->type)) {
++            case MsgType::kRegisterAck:
++              if (n >= int(sizeof(RegisterMsg))) {
++                const uint32_t vip = reinterpret_cast<RegisterMsg*>(buf)->session.virtual_ip;
++                if (vip && vip != g_vip.exchange(vip))
++                  REXLOG_INFO("[mcla-online] relay gave this device {}.{}.{}.{}", vip >> 24,
++                              (vip >> 16) & 0xFF, (vip >> 8) & 0xFF, vip & 0xFF);
++                if (g_state.load() == 1) {
++                  g_state.store(2);
++                  g_cv.notify_all();
++                }
++              }
++              break;
++            case MsgType::kPing:
++              if (n >= int(sizeof(PingMsg))) {
++                PingMsg pong = *reinterpret_cast<PingMsg*>(buf);
++                FillHeader(pong.hdr, MsgType::kPong);
++                sendto(g_control, &pong, sizeof(pong), 0, reinterpret_cast<sockaddr*>(&g_server),
++                       sizeof(g_server));
++              }
++              break;
++            case MsgType::kRelayDeliver:
++              if (n >= int(sizeof(RelayMsg))) {
++                auto* m = reinterpret_cast<RelayMsg*>(buf);
++                if (m->inner_len <= kMaxInner && n >= int(sizeof(RelayMsg)) + m->inner_len)
++                  Deliver(m, buf + sizeof(RelayMsg));
++              }
++              break;
++            default:
++              break;
++          }
++        }
++      }
++    }
++    const auto now = Clock::now();
++    if (now >= next_heartbeat) {
++      next_heartbeat = now + std::chrono::milliseconds(kHeartbeatMs);
++      SendRegister(g_state.load() == 2 ? MsgType::kHeartbeat : MsgType::kRegister);
++    }
++  }
++}
++
++bool Connect() {
++  // The relay's address.
++  std::string server = REXCVAR_GET(mcla_online_server);
++  uint16_t port = static_cast<uint16_t>(REXCVAR_GET(mcla_online_port));
++  if (!server.empty() && server != "auto") {
++    const auto colon = server.rfind(':');
++    if (colon != std::string::npos) {
++      port = static_cast<uint16_t>(std::atoi(server.c_str() + colon + 1));
++      server.resize(colon);
++    }
++    if (!Resolve(server, port, &g_server)) {
++      REXLOG_ERROR("[mcla-online] cannot resolve relay {}", server);
++      return false;
++    }
++  } else if (Discover(&g_server)) {
++    REXLOG_INFO("[mcla-online] relay found on the local network: {}:{}", inet_ntoa(g_server.sin_addr),
++                ntohs(g_server.sin_port));
++  } else if (g_discover_blocked.load()) {
++    REXLOG_ERROR("[mcla-online] the local network could not be reached (macOS: allow this app in System Settings > "
++                 "Privacy & Security > Local Network, then open SYSTEM LINK again)");
++    return false;
++  } else {
++    RelayStarter starter = g_starter.load();
++    if (!starter || !starter(port)) {
++      REXLOG_ERROR("[mcla-online] no relay on the local network and none could be started here");
++      return false;
++    }
++    REXLOG_INFO("[mcla-online] no relay on the local network: this device is the relay (UDP {})", port);
++    Resolve("127.0.0.1", port, &g_server);
++  }
++
++  g_control = socket(AF_INET, SOCK_DGRAM, 0);
++  if (g_control < 0) return false;
++  std::random_device rd;
++  g_session_id = (uint64_t(rd()) << 32) | rd();
++  g_state.store(1);
++  g_thread = std::thread(ClientMain);
++  g_thread.detach();
++  return true;
++}
++
++// Until the relay acknowledged this client (register again every half second), or the connect timeout.
++bool WaitConnected() {
++  const int timeout = std::max(500, int(REXCVAR_GET(mcla_online_connect_timeout_ms)));
++  const auto deadline = Clock::now() + std::chrono::milliseconds(timeout);
++  std::unique_lock<std::mutex> lock(g_mutex);
++  while (g_state.load() != 2 && Clock::now() < deadline) {
++    lock.unlock();
++    SendRegister(MsgType::kRegister);
++    lock.lock();
++    g_cv.wait_until(lock, std::min(deadline, Clock::now() + std::chrono::milliseconds(500)));
++  }
++  return g_state.load() == 2;
++}
++
++}  // namespace
++
++#if defined(__APPLE__)
++// macos: macOS 15 asks for Local Network access the first time an app broadcasts, and drops its sends until the
++// player answers. One relay question at launch brings that prompt up in the menus, not in the middle of SYSTEM
++// LINK, where the failed search would be taken for an empty network.
++const bool g_local_network_probe = [] {
++  std::thread([] {
++    const int fd = socket(AF_INET, SOCK_DGRAM, 0);
++    if (fd < 0) return;
++    int on = 1;
++    setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &on, sizeof(on));
++    sockaddr_in to{};
++    to.sin_family = AF_INET;
++    to.sin_port = htons(kDiscoveryPort);
++    to.sin_addr.s_addr = htonl(INADDR_BROADCAST);
++    sendto(fd, kDiscoveryAsk, sizeof(kDiscoveryAsk) - 1, 0, reinterpret_cast<sockaddr*>(&to), sizeof(to));
++    close(fd);
++  }).detach();
++  return true;
++}();
++#endif
++
++bool Enabled() { return REXCVAR_GET(mcla_online_enable); }
++
++bool EnsureStarted() {
++  if (!Enabled()) return false;
++  static std::mutex start_mutex;
++  std::lock_guard<std::mutex> lock(start_mutex);
++  if (g_state.load() == 2) return true;
++  // Once started the client keeps its relay and keeps registering; a later switch on waits again.
++  if (g_state.load() == 0 && !Connect()) {
++    REXCVAR_SET(mcla_online_enable, false);
++    return false;
++  }
++  if (WaitConnected()) return true;
++  REXLOG_ERROR("[mcla-online] the relay did not answer within {} ms: online is off",
++               REXCVAR_GET(mcla_online_connect_timeout_ms));
++  REXCVAR_SET(mcla_online_enable, false);
++  return false;
++}
++
++uint32_t VirtualIp() { return g_state.load() == 2 ? g_vip.load() : 0; }
++
++uint64_t GuestXuid(uint64_t profile_xuid) {
++  if (!Enabled()) return profile_xuid;
++  static const uint64_t xuid = [] {
++    std::random_device rd;
++    return 0x0009000000000000ull | ((uint64_t(rd()) << 16) ^ rd()) & 0x0000FFFFFFFFFFFFull;
++  }();
++  return xuid;
++}
++
++void RegisterSocket(uint16_t guest_port, uint16_t native_port) {
++  std::lock_guard<std::mutex> lock(g_mutex);
++  g_sockets[guest_port] = native_port;
++}
++
++void UnregisterSocket(uint16_t guest_port) {
++  std::lock_guard<std::mutex> lock(g_mutex);
++  g_sockets.erase(guest_port);
++}
++
++int Send(uint16_t guest_port, uint32_t dest_ip, uint16_t dest_port, const uint8_t* data, uint32_t len) {
++  if (g_state.load() != 2 || len + sizeof(PortPrefix) > kMaxInner) return -1;
++  uint8_t out[sizeof(RelayMsg) + kMaxInner];
++  auto* m = reinterpret_cast<RelayMsg*>(out);
++  FillHeader(m->hdr, MsgType::kRelay);
++  const bool broadcast = dest_ip == 0xFFFFFFFFu || (dest_ip & 0xFFu) == 0xFFu;
++  m->addr = broadcast ? 0 : dest_ip;
++  // Broadcasts go out on the discovery port: upstream's relay hands those to every peer, others only to the
++  // sender's room -- and a System Link host answers a search with a broadcast to the searcher's port, which never
++  // reached a searcher in another room.
++  m->src_port = broadcast ? kDiscoveryPortRelay : dest_port;
++  m->inner_len = static_cast<uint16_t>(len + sizeof(PortPrefix));
++  const PortPrefix pp{dest_port, guest_port};
++  std::memcpy(out + sizeof(RelayMsg), &pp, sizeof(pp));
++  std::memcpy(out + sizeof(RelayMsg) + sizeof(pp), data, len);
++  // To itself, and its own broadcasts: the relay does not echo, so they are delivered here, as a real network
++  // does (a System Link host talks to its own session over its address).
++  const uint32_t self = g_vip.load();
++  if (dest_ip == self || broadcast) {
++    DeliverTo(self, dest_port, guest_port, data, len);
++    if (!broadcast) return int(len);
++  }
++  const int n = sendto(g_control, out, sizeof(RelayMsg) + sizeof(pp) + len, 0,
++                       reinterpret_cast<sockaddr*>(&g_server), sizeof(g_server));
++  return n < 0 ? -1 : int(len);
++}
++
++bool Remote(uint16_t loopback_port, uint32_t* ip, uint16_t* port) {
++  std::lock_guard<std::mutex> lock(g_mutex);
++  auto it = g_proxy_remote.find(loopback_port);
++  if (it == g_proxy_remote.end()) return false;
++  *ip = it->second.first;
++  *port = it->second.second;
++  return true;
++}
++
++bool ServerEndpoint(char* host, size_t host_size, uint16_t* port) {
++  if (g_state.load() != 2 || !host || !host_size || !port) return false;
++  char ip[INET_ADDRSTRLEN] = {};
++  if (!inet_ntop(AF_INET, &g_server.sin_addr, ip, sizeof(ip))) return false;
++  std::snprintf(host, host_size, "%s", ip);
++  *port = ntohs(g_server.sin_port);
++  return true;
++}
++
++void SetRelayStarter(RelayStarter starter) { g_starter.store(starter); }
++
++}  // namespace rex::system::mcla_online
++
++#endif
+diff --git a/src/system/mcla_online_protocol.h b/src/system/mcla_online_protocol.h
+new file mode 100644
+index 0000000..dcee541
+--- /dev/null
++++ b/src/system/mcla_online_protocol.h
+@@ -0,0 +1,115 @@
++// LARecomp — online multiplayer wire protocol (CLIENT copy).
++//
++// MUST stay byte-identical (but for this line pair) to the server copy at
++// LARecomp src/mc_engine/online/protocol/larecomp_net_protocol.h. Plain UDP, little-endian,
++// packed structs.
++//
++// Two jobs: (1) session DIRECTORY (hosts register, clients query), (2) packet
++// RELAY so emulated LAN broadcast/unicast crosses processes/machines. Each
++// instance gets a server-assigned VIRTUAL IP used as its peer identity.
++
++#pragma once
++#include <cstdint>
++
++namespace larecomp::net {
++
++constexpr uint32_t kMagic = 0x3230434D;  // "MC02"
++constexpr uint16_t kServerPort = 31000;
++// Bumping is mandatory whenever SessionInfo changes size: peers and server
++// validate MsgHeader::version and drop mismatches, which is what keeps an old
++// build from misreading the struct.
++//   v3 added SessionInfo::gamertag.
++//   v4 added SessionInfo::props (host session properties/contexts).
++//   v5 added SessionInfo::xuid, and kPing/kPong for server-measured RTT.
++constexpr uint32_t kProtocolVersion = 5;
++constexpr uint32_t kSessionTimeoutSec = 15;
++
++enum class MsgType : uint8_t {
++  kRegister = 1,
++  kUnregister = 2,
++  kHeartbeat = 3,
++  kQuery = 4,
++  kList = 5,
++  kRegisterAck = 6,
++  kRelay = 7,
++  kRelayDeliver = 8,
++  kPing = 9,   // server -> peer: echo the token back (RTT probe)
++  kPong = 10,  // peer -> server: token echoed
++};
++
++#pragma pack(push, 1)
++
++struct MsgHeader {
++  uint32_t magic;
++  uint32_t version;
++  uint8_t type;
++};
++
++// One host session property/context, {id, 32-bit value}. Must match the SDK
++// copy in mcla_online_protocol.h byte-for-byte.
++struct SessionProp {
++  uint32_t id;
++  uint32_t value;
++};
++constexpr uint16_t kMaxSessionProps = 40;
++
++struct SessionInfo {
++  uint64_t session_id;
++  uint32_t virtual_ip;  // server-assigned peer identity (host order)
++  uint32_t host_ip;     // real source IP (network order)
++  uint16_t host_port;
++  uint32_t gamemode;
++  uint32_t map;
++  uint8_t max_players;
++  uint8_t cur_players;
++  uint8_t is_host;
++  char name[32];
++  // Profile gamertag of this peer, NUL terminated. Sent by every peer, host or
++  // not, so the server can identify who is connected (name[] is the session
++  // name, which only a host sets). Xbox gamertags are at most 15 chars.
++  // NEVER printed raw -- it is attacker controlled; see SafeTag() in server.cpp.
++  char gamertag[16];
++  // Profile XUID of this peer (0 if not signed in / unavailable). Identifies a
++  // user across reconnects and IP changes; used by the admin panel.
++  uint64_t xuid;
++  // Host session properties/contexts (event definition). prop_count valid; rest
++  // zero. Relayed verbatim; the server does not interpret them.
++  uint16_t prop_count;
++  SessionProp props[kMaxSessionProps];
++};
++
++// RTT probe. Server sends kPing with an opaque token; peer echoes it back in a
++// kPong. Server matches the token to the send time to compute round-trip.
++struct PingMsg {
++  MsgHeader hdr;
++  uint64_t token;
++};
++
++struct RegisterMsg {
++  MsgHeader hdr;
++  SessionInfo session;
++};
++
++struct QueryMsg {
++  MsgHeader hdr;
++};
++
++struct ListMsg {
++  MsgHeader hdr;
++  uint16_t count;
++  // SessionInfo entries[count] follow.
++};
++
++struct RelayMsg {
++  MsgHeader hdr;
++  uint32_t addr;      // dest vip (kRelay) or src vip (kRelayDeliver), host order
++  uint16_t src_port;
++  uint16_t inner_len;
++  // uint8_t inner[inner_len] follows.
++};
++constexpr uint16_t kMaxInner = 1408;
++
++#pragma pack(pop)
++
++}  // namespace larecomp::net
++
 diff --git a/src/system/mmio_handler.cpp b/src/system/mmio_handler.cpp
 index 2b93005..8523e21 100644
 --- a/src/system/mmio_handler.cpp
@@ -2753,6 +4540,37 @@ index 2b93005..8523e21 100644
      // The address is not found within any range, so either a write watch or an
      // actual access violation.
      if (access_violation_callback_) {
+diff --git a/src/system/xam/user_profile.cpp b/src/system/xam/user_profile.cpp
+index a77f5e6..3bb1fe6 100644
+--- a/src/system/xam/user_profile.cpp
++++ b/src/system/xam/user_profile.cpp
+@@ -13,10 +13,16 @@
+ 
+ #include <fmt/format.h>
+ 
++#include <rex/cvar.h>
+ #include <rex/logging.h>
+ #include <rex/system/kernel_state.h>
+ #include <rex/system/xam/user_profile.h>
+ 
++// android: the signed-in profile's gamertag (what other System Link players see); the relay shows it too.
++REXCVAR_DEFINE_STRING(profile_name, "", "Profile",
++                      "Gamertag of the signed-in profile, up to 15 characters (empty = User). Read at start.")
++    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
++
+ namespace rex {
+ namespace system {
+ namespace xam {
+@@ -27,6 +33,9 @@ UserProfile::UserProfile() {
+   // "You do not have permissions to perform this operation."
+   xuid_ = 0xB13EBABEBABEBABE;
+   name_ = "User";
++  if (const std::string custom = REXCVAR_GET(profile_name); !custom.empty()) {
++    name_ = custom.substr(0, 15);
++  }
+ 
+   // https://cs.rin.ru/forum/viewtopic.php?f=38&t=60668&hilit=gfwl+live&start=195
+   // https://github.com/arkem/py360/blob/master/py360/constants.py
 diff --git a/src/system/xmemory.cpp b/src/system/xmemory.cpp
 index 76cc877..0a16ce0 100644
 --- a/src/system/xmemory.cpp
@@ -2785,6 +4603,219 @@ index 76cc877..0a16ce0 100644
          return true;
        }
      }
+diff --git a/src/system/xsocket.cpp b/src/system/xsocket.cpp
+index 2d13ac8..4bd2e4b 100644
+--- a/src/system/xsocket.cpp
++++ b/src/system/xsocket.cpp
+@@ -14,6 +14,7 @@
+ #include <rex/kernel/xam/module.h>
+ #include <rex/platform.h>
+ #include <rex/system/kernel_state.h>
++#include <rex/system/mcla_online.h>
+ #include <rex/system/xsocket.h>
+ // #include <rex/system/xnet.h>
+ 
+@@ -26,11 +27,30 @@
+ #include <WS2tcpip.h>
+ #else
+ #include <arpa/inet.h>
++#include <fcntl.h>
+ #include <netinet/in.h>
+ #include <netinet/ip.h>
++#include <sys/ioctl.h>
+ #include <sys/socket.h>
+ #endif
+ 
++#include <rex/types.h>
++#include <rex/cvar.h>
++#include <rex/logging.h>
++
++#include <atomic>
++#include <cerrno>
++
++// android: the first lines of every socket's life (online System Link bring-up); a cap keeps polling out of the log
++REXCVAR_DEFINE_BOOL(mcla_net_trace, false, "MCLA/Multiplayer",
++                    "Log the guest's socket calls and network API calls (System Link debugging; the first few "
++                    "thousand lines). Read live.")
++    .lifecycle(rex::cvar::Lifecycle::kHotReload);
++
++// android: the guest's socket activity, while mcla_net_trace is on; a cap keeps polling out of the log
++static std::atomic<int> g_net_trace{0};
++#define NET_TRACE(...)                                                                      do {                                                                                        if (REXCVAR_GET(mcla_net_trace) && g_net_trace.fetch_add(1) < 2000) REXLOG_INFO(__VA_ARGS__);   } while (0)
++
+ namespace rex::system {
+ 
+ XSocket::XSocket(KernelState* kernel_state) : XObject(kernel_state, kObjectType) {}
+@@ -53,6 +73,7 @@ X_STATUS XSocket::Initialize(AddressFamily af, Type type, Protocol proto) {
+   }
+ 
+   native_handle_ = socket(af, type, proto);
++  NET_TRACE("[net] socket af {} type {} proto {} -> fd {}", int(af), int(type), int(proto_), int64_t(native_handle_));
+   if (native_handle_ == -1) {
+     return X_STATUS_UNSUCCESSFUL;
+   }
+@@ -61,6 +82,10 @@ X_STATUS XSocket::Initialize(AddressFamily af, Type type, Protocol proto) {
+ }
+ 
+ X_STATUS XSocket::Close() {
++  if (relayed_) {
++    mcla_online::UnregisterSocket(bound_port_);
++    relayed_ = false;
++  }
+   int ret = rex::net::socket_close(native_handle_);
+   if (ret != 0) {
+     return X_STATUS_UNSUCCESSFUL;
+@@ -70,11 +95,29 @@ X_STATUS XSocket::Close() {
+ }
+ 
+ X_STATUS XSocket::SetOption(uint32_t level, uint32_t optname, void* optval_ptr, uint32_t optlen) {
++  NET_TRACE("[net] fd {} setsockopt level {:#x} opt {:#x} len {}", int64_t(native_handle_), level, optname, optlen);
+   if (level == 0xFFFF && (optname == 0x5801 || optname == 0x5802)) {
+     // Disable socket encryption
+     secure_ = false;
+     return X_STATUS_SUCCESS;
+   }
++#if !REX_PLATFORM_WIN32
++  // android: the guest's SOL_SOCKET is Winsock's 0xFFFF, which POSIX refuses. Online, the options a System Link
++  // socket sets are mapped (broadcast is the relay's anyway) and the rest taken as done.
++  if (level == 0xFFFF && mcla_online::Enabled()) {
++    if (optname == 0x0020) {  // SO_BROADCAST
++      broadcast_socket_ = true;
++      return X_STATUS_SUCCESS;
++    }
++    int native = optname == 0x0004 ? SO_REUSEADDR : optname == 0x1001 ? SO_SNDBUF : optname == 0x1002 ? SO_RCVBUF : 0;
++    if (native && optval_ptr && optlen >= 4) {
++      uint32_t value;
++      std::memcpy(&value, optval_ptr, 4);
++      setsockopt(native_handle_, SOL_SOCKET, native, &value, sizeof(value));
++    }
++    return X_STATUS_SUCCESS;
++  }
++#endif
+ 
+   int ret = setsockopt(native_handle_, level, optname, (char*)optval_ptr, optlen);
+   if (ret < 0) {
+@@ -91,6 +134,27 @@ X_STATUS XSocket::SetOption(uint32_t level, uint32_t optname, void* optval_ptr,
+ }
+ 
+ X_STATUS XSocket::IOControl(uint32_t cmd, uint8_t* arg_ptr) {
++  NET_TRACE("[net] fd {} ioctl {:#x}", int64_t(native_handle_), cmd);
++#if !REX_PLATFORM_WIN32
++  // android: the guest's commands are Winsock's (FIONBIO 0x8004667E, FIONREAD 0x4004667F) and its argument a
++  // big-endian u32; POSIX ioctl refuses those numbers, so a socket the game made non-blocking stayed blocking.
++  if (cmd == 0x8004667E || cmd == 0x4004667F) {
++    uint32_t be = 0;
++    std::memcpy(&be, arg_ptr, 4);
++    if (cmd == 0x8004667E) {
++      const int fd = static_cast<int>(native_handle_);
++      const int flags = fcntl(fd, F_GETFL, 0);
++      if (flags < 0 || fcntl(fd, F_SETFL, be ? (flags | O_NONBLOCK) : (flags & ~O_NONBLOCK)) < 0)
++        return X_STATUS_UNSUCCESSFUL;
++      return X_STATUS_SUCCESS;
++    }
++    int avail = 0;
++    if (ioctl(static_cast<int>(native_handle_), FIONREAD, &avail) < 0) return X_STATUS_UNSUCCESSFUL;
++    const uint32_t out = rex::byte_swap(static_cast<uint32_t>(avail));
++    std::memcpy(arg_ptr, &out, 4);
++    return X_STATUS_SUCCESS;
++  }
++#endif
+   int ret = rex::net::socket_ioctl(native_handle_, cmd, arg_ptr);
+   if (ret < 0) {
+     // TODO: Get last error
+@@ -102,6 +166,7 @@ X_STATUS XSocket::IOControl(uint32_t cmd, uint8_t* arg_ptr) {
+ 
+ X_STATUS XSocket::Connect(N_XSOCKADDR* name, int name_len) {
+   int ret = connect(native_handle_, (sockaddr*)name, name_len);
++  NET_TRACE("[net] fd {} connect -> {} errno {}", int64_t(native_handle_), ret, ret < 0 ? errno : 0);
+   if (ret < 0) {
+     return X_STATUS_UNSUCCESSFUL;
+   }
+@@ -110,7 +175,31 @@ X_STATUS XSocket::Connect(N_XSOCKADDR* name, int name_len) {
+ }
+ 
+ X_STATUS XSocket::Bind(N_XSOCKADDR_IN* name, int name_len) {
++  // android: online, a datagram socket is the relay's; its native side listens on loopback for what the relay
++  // delivers (rex/system/mcla_online.h).
++  if (type_ == X_SOCK_DGRAM && mcla_online::EnsureStarted()) {
++    sockaddr_in loop{};
++    loop.sin_family = AF_INET;
++    loop.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
++    socklen_t loop_len = sizeof(loop);
++    if (bind(native_handle_, (sockaddr*)&loop, sizeof(loop)) < 0 ||
++        getsockname(native_handle_, (sockaddr*)&loop, &loop_len) < 0) {
++      return X_STATUS_UNSUCCESSFUL;
++    }
++    bound_ = true;
++    bound_port_ = name->sin_port;
++    // Port 0 asks for any free port: getsockname then answered 0, and QUICK CRUISE gave up on that socket.
++    // The native loopback port is free and unique on this device.
++    if (bound_port_ == 0) bound_port_ = ntohs(loop.sin_port);
++    relayed_ = true;
++    mcla_online::RegisterSocket(bound_port_, ntohs(loop.sin_port));
++    NET_TRACE("[net] fd {} bind guest port {} relayed (loopback {})", int64_t(native_handle_), ntohs(bound_port_),
++              ntohs(loop.sin_port));
++    return X_STATUS_SUCCESS;
++  }
+   int ret = bind(native_handle_, (sockaddr*)name, name_len);
++  NET_TRACE("[net] fd {} bind port {} native -> {} errno {}", int64_t(native_handle_), ntohs(name->sin_port), ret,
++            ret < 0 ? errno : 0);
+   if (ret < 0) {
+     return X_STATUS_UNSUCCESSFUL;
+   }
+@@ -123,6 +212,7 @@ X_STATUS XSocket::Bind(N_XSOCKADDR_IN* name, int name_len) {
+ 
+ X_STATUS XSocket::Listen(int backlog) {
+   int ret = listen(native_handle_, backlog);
++  NET_TRACE("[net] fd {} listen -> {}", int64_t(native_handle_), ret);
+   if (ret < 0) {
+     return X_STATUS_UNSUCCESSFUL;
+   }
+@@ -190,11 +280,21 @@ int XSocket::RecvFrom(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADD
+   socklen_t nfromlen = sizeof(sockaddr_in);
+   int ret = recvfrom(native_handle_, reinterpret_cast<char*>(buf), buf_len, flags,
+                      (sockaddr*)&nfrom, &nfromlen);
++  if (ret >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK))
++    NET_TRACE("[net] fd {} recvfrom -> {} errno {} from port {}", int64_t(native_handle_), ret, ret < 0 ? errno : 0,
++              ntohs(nfrom.sin_port));
+   if (from) {
+     from->sin_family = nfrom.sin_family;
+     from->sin_addr = ntohl(nfrom.sin_addr.s_addr);  // BE <- BE
+     from->sin_port = nfrom.sin_port;
+     std::memset(from->x_sin_zero, 0, sizeof(from->x_sin_zero));
++    // android: a relayed datagram comes from the loopback socket standing for its sender
++    uint32_t remote_ip;
++    uint16_t remote_port;
++    if (relayed_ && ret >= 0 && mcla_online::Remote(ntohs(nfrom.sin_port), &remote_ip, &remote_port)) {
++      from->sin_addr = remote_ip;
++      from->sin_port = remote_port;
++    }
+   }
+ 
+   if (from_len) {
+@@ -205,6 +305,7 @@ int XSocket::RecvFrom(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADD
+ }
+ 
+ int XSocket::Send(const uint8_t* buf, uint32_t buf_len, uint32_t flags) {
++  NET_TRACE("[net] fd {} send len {}", int64_t(native_handle_), buf_len);
+   return send(native_handle_, reinterpret_cast<const char*>(buf), buf_len, flags);
+ }
+ 
+@@ -221,6 +322,14 @@ int XSocket::SendTo(uint8_t* buf, uint32_t buf_len, uint32_t flags, N_XSOCKADDR_
+   }
+   */
+ 
++  NET_TRACE("[net] fd {} sendto {:08X}:{} len {} relayed {}", int64_t(native_handle_),
++            to ? uint32_t(to->sin_addr) : 0u, to ? ntohs(to->sin_port) : 0, buf_len, relayed_);
++  if (relayed_) {
++    // android: to the relay, addressed by virtual IP (rex/system/mcla_online.h)
++    return mcla_online::Send(bound_port_, to ? uint32_t(to->sin_addr) : 0xFFFFFFFFu,
++                             to ? uint16_t(to->sin_port) : bound_port_, buf, buf_len);
++  }
++
+   sockaddr_in nto;
+   if (to) {
+     nto.sin_addr.s_addr = to->sin_addr;
 diff --git a/src/ui/CMakeLists.txt b/src/ui/CMakeLists.txt
 index 5bd3dc5..bd2c538 100644
 --- a/src/ui/CMakeLists.txt
@@ -2845,19 +4876,36 @@ index 0000000..51cc5cb
 +}  // namespace ui
 +}  // namespace rex
 diff --git a/src/ui/window_sdl.cpp b/src/ui/window_sdl.cpp
-index 2251429..022f612 100644
+index 2251429..4b5ccbb 100644
 --- a/src/ui/window_sdl.cpp
 +++ b/src/ui/window_sdl.cpp
-@@ -35,6 +35,8 @@
+@@ -35,6 +35,15 @@
  #include <SDL3/SDL_metal.h>
  
  #include <rex/ui/surface_mac.h>
++
++// macos: a Retina window makes the swap chain twice the window's size each way (2880x1800 on a 13" Air) and the
++// renderer upscales a 720-line game image to it every frame (measured: 5 ms/frame of 25 on an M1). Off, the
++// swap chain is the window's size in points and the window server scales it to the panel for free.
++REXCVAR_DEFINE_BOOL(macos_retina, false, "Display",
++                    "macOS: render at the display's full Retina resolution (slower). Off: at the window's size "
++                    "in points, scaled to the panel by macOS. Read when the window opens.");
 +#elif REX_PLATFORM_ANDROID
 +#include <rex/ui/surface_android.h>  // android
  #else
  #include <X11/Xlib-xcb.h>
  #include <rex/ui/surface_gnulinux.h>
-@@ -398,6 +400,15 @@ std::unique_ptr<Surface> WindowSDL::CreateSurfaceImpl(Surface::TypeFlags allowed
+@@ -138,6 +147,9 @@ bool WindowSDL::OpenImpl() {
+   // uses logical points and applies the backing scale itself.
+   SDL_WindowFlags flags = SDL_WINDOW_RESIZABLE | SDL_WINDOW_HIGH_PIXEL_DENSITY | SDL_WINDOW_HIDDEN;
+ #if REX_PLATFORM_MAC
++  if (!REXCVAR_GET(macos_retina)) {
++    flags &= ~SDL_WINDOW_HIGH_PIXEL_DENSITY;
++  }
+   int initial_width = int(GetDesiredLogicalWidth());
+   int initial_height = int(GetDesiredLogicalHeight());
+ #else
+@@ -398,6 +410,15 @@ std::unique_ptr<Surface> WindowSDL::CreateSurfaceImpl(Surface::TypeFlags allowed
        SDL_Metal_DestroyView(metal_view);
      }
    }
@@ -2873,14 +4921,46 @@ index 2251429..022f612 100644
  #else
    SDL_PropertiesID props = SDL_GetWindowProperties(sdl_window_);
    if (allowed_types & Surface::kTypeFlag_WaylandSurface) {
+diff --git a/src/ui/windowed_app_context_sdl.cpp b/src/ui/windowed_app_context_sdl.cpp
+index dc0b4c2..86e2ced 100644
+--- a/src/ui/windowed_app_context_sdl.cpp
++++ b/src/ui/windowed_app_context_sdl.cpp
+@@ -85,6 +85,17 @@ void SDLWindowedAppContext::PlatformQuitFromUIThread() {
+ }
+ 
+ int SDLWindowedAppContext::RunMainMessageLoop() {
++#if defined(__ANDROID__)
++  // android: SDL3 has no blocking wait here, and with a gamepad open SDL_WaitEvent pumps every millisecond: the
++  // UI thread took a whole core (measured: 96-100 % on the Odin 3 and a Galaxy S22+), heat the guest then lost to
++  // throttling. Drain what is queued, then sleep 4 ms.
++  while (!HasQuitFromUIThread()) {
++    SDL_Event event;
++    while (!HasQuitFromUIThread() && SDL_PollEvent(&event)) ProcessEvent(event);
++    SDL_DelayNS(4000000);
++  }
++  return EXIT_SUCCESS;
++#endif
+   while (!HasQuitFromUIThread()) {
+     SDL_Event event;
+     if (!SDL_WaitEvent(&event)) {
 diff --git a/src/ui/windowed_app_main_sdl.cpp b/src/ui/windowed_app_main_sdl.cpp
-index 77bb1dc..de966d5 100644
+index 77bb1dc..18f93dc 100644
 --- a/src/ui/windowed_app_main_sdl.cpp
 +++ b/src/ui/windowed_app_main_sdl.cpp
-@@ -34,6 +34,18 @@
+@@ -34,6 +34,28 @@
  #include <shellapi.h>
  #endif
  
++#if REX_PLATFORM_MAC
++#include <unistd.h>
++
++#include <cstdio>
++#include <cstring>
++#include <filesystem>
++
++#include <rex/filesystem.h>
++#endif
++
 +#if REX_PLATFORM_ANDROID
 +#include <android/log.h>
 +#include <unistd.h>
@@ -2896,7 +4976,7 @@ index 77bb1dc..de966d5 100644
  namespace {
  
  int RunWindowedApp(int argc, char** argv) {
-@@ -124,6 +136,68 @@ int WINAPI wWinMain(HINSTANCE hinstance, HINSTANCE hinstance_prev, LPWSTR comman
+@@ -124,6 +146,110 @@ int WINAPI wWinMain(HINSTANCE hinstance, HINSTANCE hinstance_prev, LPWSTR comman
    return RunWindowedApp(static_cast<int>(argv_ptrs.size()), argv_ptrs.data());
  }
  
@@ -2962,14 +5042,82 @@ index 77bb1dc..de966d5 100644
 +  return result;
 +}
 +
++#elif REX_PLATFORM_MAC
++
++// macos: an app started from Finder runs with "/" as its working directory and no terminal. The data folder
++// (GetExecutableFolder: ~/Library/Application Support/<app name> for a bundle) becomes the working directory,
++// stdout and stderr go to <data>/log.txt (the previous start's as log.prev.txt), and Finder's -psn_ argument is
++// dropped.
++int main(int argc, char* argv[]) {
++  const std::filesystem::path data = rex::filesystem::GetExecutableFolder();
++  std::error_code ec;
++  std::filesystem::create_directories(data, ec);
++  (void)!chdir(data.c_str());
++  const std::string log_path = (data / "log.txt").string();
++  std::rename(log_path.c_str(), (data / "log.prev.txt").string().c_str());
++  if (std::freopen(log_path.c_str(), "w", stdout)) {
++    setvbuf(stdout, nullptr, _IOLBF, 0);
++    dup2(fileno(stdout), fileno(stderr));
++    setvbuf(stderr, nullptr, _IONBF, 0);
++  }
++  std::vector<char*> args;
++  for (int i = 0; i < argc; ++i) {
++    if (i > 0 && argv[i] && std::strncmp(argv[i], "-psn_", 5) == 0) continue;
++    args.push_back(argv[i]);
++  }
++  std::printf("rexglue macos: data folder %s, log %s\n", data.c_str(), log_path.c_str());
++  // First start: the bundle's Contents/Resources/defaults (a starting config, the gamepad mappings) is copied into
++  // the data folder; files already there are never replaced.
++  const std::filesystem::path defaults =
++      rex::filesystem::GetExecutablePath().parent_path().parent_path() / "Resources" / "defaults";
++  for (const auto& entry : std::filesystem::directory_iterator(defaults, ec)) {
++    const std::filesystem::path target = data / entry.path().filename();
++    if (entry.is_regular_file(ec) && !std::filesystem::exists(target, ec)) {
++      std::filesystem::copy_file(entry.path(), target, ec);
++      std::printf("rexglue macos: %s copied into the data folder\n", entry.path().filename().c_str());
++    }
++  }
++  args.push_back(nullptr);
++  const int result = RunWindowedApp(int(args.size()) - 1, args.data());
++  std::printf("rexglue macos: app returned %d\n", result);
++  std::fflush(stdout);
++  return result;
++}
++
  #else
  
  int main(int argc, char* argv[]) {
 diff --git a/thirdparty/CMakeLists.txt b/thirdparty/CMakeLists.txt
-index f102b56..4eb4e47 100644
+index f102b56..4d00a4c 100644
 --- a/thirdparty/CMakeLists.txt
 +++ b/thirdparty/CMakeLists.txt
-@@ -290,7 +290,7 @@ set(SDL_DUMMYVIDEO OFF CACHE BOOL "" FORCE)
+@@ -49,7 +49,9 @@ if(REXGLUE_USE_VULKAN)
+         vulkan-headers vulkan-memory-allocator
+         spirv-headers spirv-tools glslang
+     )
+-    if(APPLE)
++    # macos: REXGLUE_MOLTENVK_PREBUILT (path to a libMoltenVK.dylib) skips building the loader and MoltenVK,
++    # which needs Xcode; a cross build from Linux uses the MoltenVK release's dylib for both.
++    if(APPLE AND NOT REXGLUE_MOLTENVK_PREBUILT)
+         list(APPEND REQUIRED_SUBMODULES vulkan-loader moltenvk)
+     endif()
+ endif()
+@@ -201,7 +203,13 @@ if(REXGLUE_USE_VULKAN)
+     set(VMA_ENABLE_INSTALL ON CACHE BOOL "" FORCE)
+     add_subdirectory(vulkan-memory-allocator)
+ 
+-    if(APPLE)
++    if(APPLE AND REXGLUE_MOLTENVK_PREBUILT)
++        # macos: MoltenVK exports vkGetInstanceProcAddr itself, so it also stands in for the loader.
++        foreach(_rexglue_vk_target MoltenVK::MoltenVK Vulkan::Loader)
++            add_library(${_rexglue_vk_target} SHARED IMPORTED GLOBAL)
++            set_target_properties(${_rexglue_vk_target} PROPERTIES IMPORTED_LOCATION "${REXGLUE_MOLTENVK_PREBUILT}")
++        endforeach()
++    elseif(APPLE)
+         # Build the loader and MoltenVK revisions shipped by the pinned SDK.
+         # They remain runtime-loaded; no Vulkan implementation is linked into
+         # rexglue itself.
+@@ -290,7 +298,7 @@ set(SDL_DUMMYVIDEO OFF CACHE BOOL "" FORCE)
  
  # Linux video and audio backends. Both video drivers are always built so the
  # one in use stays a runtime choice.

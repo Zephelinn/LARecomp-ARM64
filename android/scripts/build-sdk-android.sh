@@ -3,8 +3,8 @@
 # Paths: see documentation/ANDROID.md (Building). Low load: JOBS<=3, nice, ionice.
 # Usage: build-sdk-android.sh [configure|build|install] (default: configure + build + install)
 set -o pipefail
-L=${LARECOMP_ANDROID_ROOT:-/bo1/larecomp}
-NDK=${ANDROID_NDK:-/bo1/ndk/ndk-r30/android-ndk-r30}
+L=${LARECOMP_ANDROID_ROOT:-$HOME/larecomp-android}
+NDK=${ANDROID_NDK:-$L/android-ndk-r30}
 SRC=$L/sdk
 SUF=; [ "${BUILD_TYPE:-RelWithDebInfo}" = RelWithDebInfo ] || SUF=-$(echo $BUILD_TYPE | tr A-Z a-z)  # per build type folders
 B=$L/build/sdk-android$SUF

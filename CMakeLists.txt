@@ -118,6 +118,7 @@ set(LARECOMP_SOURCES
     src/mc_engine/online/tournament.cpp
     src/mc_engine/online/system_link.cpp
     src/mc_engine/online/relay_info.cpp
+    src/mc_engine/online/online_garage.cpp
     src/mc_engine/online/online_toast.cpp
     src/mc_engine/online/xbox_live.cpp
     src/mc_engine/online/race_props.cpp
@@ -167,6 +168,7 @@ set(LARECOMP_SOURCES
     src/mc_engine/ui/imgui_theme.cpp
     src/mc_engine/ui/debug_overlay.cpp
     src/mc_engine/ui/controller_toast.cpp
+    src/mc_engine/ui/fps_counter.cpp
     src/mc_engine/ui/gamepad.cpp
     src/mc_engine/ui/settings.cpp
     src/mc_engine/ui/achievements.cpp
@@ -233,10 +235,49 @@ set(LARECOMP_NATIVE_GFX_SOURCES
     src/native_gfx/d3d12/barrier_batch.cpp
     src/native_gfx/d3d12/untile_pass.cpp
 )
+# macos: the installer's ISO file dialog (NSOpenPanel)
+if(APPLE)
+    enable_language(OBJCXX)
+    list(APPEND LARECOMP_SOURCES src/isoinstaller/iso_picker_macos.mm)
+endif()
+# android: the relay inside the game (relay_host.cpp), for System Link between devices without a PC.
+# macos: the same (portable POSIX).
+if(ANDROID OR APPLE)
+    list(APPEND LARECOMP_SOURCES
+        src/mc_engine/online/relay_server/relay_server.cpp
+        src/mc_engine/online/relay_server/relay_host.cpp)
+    set_source_files_properties(src/mc_engine/online/relay_server/relay_server.cpp
+        PROPERTIES COMPILE_DEFINITIONS LARECOMP_RELAY_EMBEDDED=1)
+endif()
+
 if(WIN32)
     list(APPEND LARECOMP_SOURCES ${LARECOMP_NATIVE_GFX_SOURCES})
 else()
     list(APPEND LARECOMP_SOURCES src/native_gfx/native_gfx_off.cpp)
+    # android: the Plume renderer (LARECOMP_GPU) needs the platform-neutral guest side of native_gfx: the hooks on
+    # the game's D3D calls, the guest GPU register window and vblank (no-command-processor mode) and the decoders.
+    if(LARECOMP_GPU)
+        list(APPEND LARECOMP_SOURCES
+            src/native_gfx/shader_identity.cpp
+            src/native_gfx/vertex_declaration.cpp
+            src/native_gfx/hooks.cpp
+            src/native_gfx/guest/guest_fence.cpp
+            src/native_gfx/guest/occlusion.cpp
+            src/native_gfx/guest/texture_registry.cpp
+            src/native_gfx/guest/texture_ownership.cpp
+            src/native_gfx/guest/resource_lock.cpp
+            src/native_gfx/guest/vblank_probe.cpp
+            src/native_gfx/guest/host_heap.cpp
+            src/native_gfx/guest/host_resource_heap.cpp
+            src/native_gfx/guest/guest_constants.cpp
+            src/native_gfx/guest/guest_resources.cpp
+            src/native_gfx/guest/texture_format.cpp
+            src/native_gfx/guest/vertex_fetch_decode.cpp
+            src/native_gfx/guest/render_state.cpp
+            src/native_probe/mcla_gfx_probe.cpp
+            src/native_gfx/nocp/guest_gpu.cpp
+            src/native_gfx/nocp/nocp_app.cpp)
+    endif()
 endif()
 if(REXGLUE_ENABLE_XEO3_TARGET)
     # The XEO3 DLL is a separate build, not a variant of this one: it needs the
@@ -308,6 +349,12 @@ else()
     # emulation is a runtime-loaded plugin now, so it is never linked and
     # TARGET_RUNTIME_DLLS does not see it.
     rexglue_setup_target(larecomp GPU_PLUGINS xenos)
+    if(APPLE)
+        # macos: AppKit for the ISO dialog; the app runs from a bundle with its dylibs in Contents/Frameworks
+        target_link_libraries(larecomp PRIVATE "-framework AppKit")
+        set_target_properties(larecomp PROPERTIES BUILD_RPATH "@executable_path/../Frameworks;@executable_path"
+                                                  INSTALL_RPATH "@executable_path/../Frameworks;@executable_path")
+    endif()
 
     # The Plume renderer, src/gpu.
     # Every backend the platform has is built in -- D3D12 and Vulkan on Windows,
@@ -332,6 +379,13 @@ else()
         else()
             set(LARECOMP_GPU_BACKENDS VULKAN)
         endif()
+        # macos: Plume's Metal backend beside Vulkan (MoltenVK); mcla_gpu_backend picks one at start.
+        if(APPLE)
+            option(LARECOMP_GPU_METAL "macOS: build the Metal backend of the Plume renderer (not published in this fork)" OFF)
+            if(LARECOMP_GPU_METAL)
+                list(APPEND LARECOMP_GPU_BACKENDS METAL)
+            endif()
+        endif()
         foreach(_larecomp_gpu_dep plume/plume_render_interface.h dxc-bin/CMakeLists.txt)
             if(NOT EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/${_larecomp_gpu_dep}")
                 message(FATAL_ERROR "thirdparty/${_larecomp_gpu_dep} is missing: "
@@ -348,11 +402,24 @@ else()
         if(NOT TARGET Microsoft::DirectXShaderCompiler)
             add_subdirectory(thirdparty/dxc-bin EXCLUDE_FROM_ALL)
         endif()
+        # android: dxc-bin picks the binary for the target processor (arm64); the host shaders compile on the
+        # build machine, so a cross build runs its x64 Linux dxc.
+        # macos: a cross build from Linux (darwin-arm64 toolchain) likewise runs the x64 Linux dxc.
+        if((ANDROID OR (APPLE AND CMAKE_HOST_SYSTEM_NAME STREQUAL "Linux")) AND
+           CMAKE_HOST_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+            set(_larecomp_dxc_dir "${CMAKE_CURRENT_SOURCE_DIR}/thirdparty/dxc-bin")
+            set(DIRECTX_DXC_TOOL "LD_LIBRARY_PATH=${_larecomp_dxc_dir}/lib/x64" "${_larecomp_dxc_dir}/bin/x64/dxc-linux"
+                CACHE INTERNAL "")
+        endif()
         add_subdirectory(src/gpu)
         # The renderer's objects, and plume's archive without plume's include
         # directories in larecomp's own translation units (CMP0131 is NEW with
         # cmake_minimum_required 3.25). The rest of larecomp sees only gpu.h.
         target_link_libraries(larecomp PRIVATE larecomp_gpu $<LINK_ONLY:plume>)
+        if(ANDROID OR APPLE)
+            # android, macos: dxgiformat.h (DirectX-Headers, MIT) for the DXGI_FORMAT values native_gfx's decoders use
+            target_include_directories(larecomp PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/android/compat")
+        endif()
         target_compile_definitions(larecomp PRIVATE LARECOMP_HAS_GPU=1)
         message(STATUS "larecomp: Plume renderer (src/gpu) built for ${LARECOMP_GPU_BACKENDS}")
     endif()

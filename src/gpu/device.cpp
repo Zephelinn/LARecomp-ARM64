@@ -4,6 +4,12 @@
 
 #include <rex/logging.h>
 
+#if defined(LARECOMP_GPU_HAS_METAL)
+#include <rex/hash.h>
+
+#include "backend_metal.h"
+#endif
+
 namespace mcla::gpu {
 
 Device::~Device() {
@@ -18,9 +24,7 @@ bool Device::Initialize(const Options& options) {
   // The backend asked for, then the other one the build has. Running another
   // than the one asked for is never quiet: logged here, and the caller tells
   // the user (fell_back()).
-  const Backend order[2] = {
-      options.backend,
-      options.backend == Backend::kD3D12 ? Backend::kVulkan : Backend::kD3D12};
+  const Backend order[2] = {options.backend, OtherBackend(options.backend)};
   for (const Backend backend : order) {
     if (!BackendCompiled(backend)) {
       continue;
@@ -74,7 +78,9 @@ bool Device::Open(const Options& options) {
   // sets (descriptors.h), which need descriptor indexing. A device without
   // either cannot run a single draw, so it is refused here rather than at the
   // first one. D3D12 has both by definition at the feature level Plume asks for.
-  if (ActiveBackend() == Backend::kVulkan) {
+  // macos: the same on Metal (Plume's Metal backend reports both from the OS
+  // version and GPU family).
+  if (ActiveBackend() == Backend::kVulkan || ActiveBackend() == Backend::kMetal) {
     const auto& caps = device_->getCapabilities();
     const char* missing = !caps.bufferDeviceAddress ? "buffer device address"
                           : !caps.descriptorIndexing ? "descriptor indexing"
@@ -87,6 +93,28 @@ bool Device::Open(const Options& options) {
       return false;
     }
   }
+#if defined(LARECOMP_GPU_HAS_METAL)
+  // macos: what the Metal path needs beyond Plume's capabilities, and every
+  // shader translated and compiled before the first frame (backend_metal.h).
+  // Either failing leaves Metal for Vulkan (MoltenVK) here, before a swap chain
+  // exists on the window's layer.
+  if (ActiveBackend() == Backend::kMetal) {
+    std::string why;
+    if (!backend::metal::CheckDevice(device_.get(), why)) {
+      REXLOG_ERROR("[gpu] Metal: {}; falling back to Vulkan (MoltenVK)", why);
+      device_.reset();
+      interface_.reset();
+      return false;
+    }
+    if (!backend::metal::PrepareShaders(device_.get())) {
+      REXLOG_ERROR("[gpu] Metal: shaders failed to translate or compile (listed above); falling "
+                   "back to Vulkan (MoltenVK). mcla_gpu_backend = \"vulkan\" skips the attempt");
+      device_.reset();
+      interface_.reset();
+      return false;
+    }
+  }
+#endif
 
   queue_ = device_->createCommandQueue(plume::RenderCommandListType::DIRECT);
   if (backend::IsNullBacked(queue_.get())) {
@@ -96,6 +124,12 @@ bool Device::Open(const Options& options) {
     interface_.reset();
     return false;
   }
+#if defined(__ANDROID__)
+  present_queue_ = device_->createCommandQueue(plume::RenderCommandListType::DIRECT);
+  if (backend::IsNullBacked(present_queue_.get())) {
+    present_queue_.reset();
+  }
+#endif
 
   const auto& caps = device_->getCapabilities();
   const auto vram = QueryVideoMemory();
@@ -117,6 +151,14 @@ void Device::Shutdown() {
   if (debug_layer_) {
     report.Capture(device_.get());
   }
+#if defined(LARECOMP_GPU_HAS_METAL)
+  {
+    std::lock_guard<std::mutex> lock(metal_mutex_);
+    metal_variants_.clear();
+    metal_shaders_.clear();
+  }
+#endif
+  present_queue_.reset();
   queue_.reset();
   device_.reset();
   interface_.reset();
@@ -217,6 +259,28 @@ std::unique_ptr<plume::RenderShader> Device::CreateShader(const void* data, uint
     REXLOG_ERROR("[gpu] shader '{}' has no bytecode", name ? name : "?");
     return nullptr;
   }
+#if defined(LARECOMP_GPU_HAS_METAL)
+  // macos: the SPIR-V becomes MSL first (backend_metal.h); the pixel shaders'
+  // outputs are remembered for the pipelines that need a variant.
+  if (ActiveBackend() == Backend::kMetal) {
+    msl::Interface interface;
+    std::string error;
+    auto shader = backend::metal::CreateShader(device_.get(), data, size, msl::Options{},
+                                               &interface, error);
+    if (!shader) {
+      REXLOG_ERROR("[gpu] Metal: shader '{}' failed: {}", name ? name : "?", error);
+      ReportCreationFailure("shader", name);
+      return nullptr;
+    }
+    if (name) {
+      shader->setName(name);
+    }
+    std::lock_guard<std::mutex> lock(metal_mutex_);
+    metal_shaders_[shader.get()] =
+        MetalShaderSource{data, size, XXH3_64bits(data, size_t(size)), interface};
+    return shader;
+  }
+#endif
   const plume::RenderShaderFormat format = HostShaderFormat();
   auto shader = device_->createShader(data, size, entry_point, format);
   if (backend::IsNullBacked(shader.get())) {
@@ -286,7 +350,27 @@ std::unique_ptr<plume::RenderPipeline> Device::CreateGraphicsPipeline(
   if (!device_ || IsLost()) {
     return nullptr;
   }
+#if defined(LARECOMP_GPU_HAS_METAL)
+  // macos: Metal refuses a fragment function that writes an output the
+  // pipeline has no attachment for; such a pipeline gets a variant of its
+  // pixel shader with those outputs compiled out (as MoltenVK does).
+  plume::RenderGraphicsPipelineDesc metal_desc;
+  if (ActiveBackend() == Backend::kMetal && desc.pixelShader) {
+    const plume::RenderShader* pixel = MetalPixelShaderFor(desc, name);
+    if (!pixel) {
+      REXLOG_ERROR("[gpu] graphics pipeline '{}' failed: no Metal variant of its pixel shader",
+                   name ? name : "?");
+      return nullptr;
+    }
+    if (pixel != desc.pixelShader) {
+      metal_desc = desc;
+      metal_desc.pixelShader = pixel;
+    }
+  }
+  auto pipeline = device_->createGraphicsPipeline(metal_desc.pixelShader ? metal_desc : desc);
+#else
   auto pipeline = device_->createGraphicsPipeline(desc);
+#endif
   if (backend::IsNullBacked(pipeline.get())) {
     REXLOG_ERROR("[gpu] graphics pipeline '{}' failed", name ? name : "?");
     ReportCreationFailure("graphics pipeline", name);
@@ -346,6 +430,54 @@ void Device::ReportCreationFailure(const char* what, const char* name) {
   REXLOG_ERROR("[gpu] {} '{}' failed with the device alive: VRAM {} of {} MiB in use",
                what, name ? name : "?", vram.used >> 20, vram.budget >> 20);
 }
+
+#if defined(LARECOMP_GPU_HAS_METAL)
+const plume::RenderShader* Device::MetalPixelShaderFor(const plume::RenderGraphicsPipelineDesc& desc,
+                                                       const char* name) {
+  std::lock_guard<std::mutex> lock(metal_mutex_);
+  const auto it = metal_shaders_.find(desc.pixelShader);
+  if (it == metal_shaders_.end()) {
+    return desc.pixelShader;  // not made by CreateShader: nothing known, used as it is
+  }
+  const MetalShaderSource& source = it->second;
+  // The outputs the pipeline can take: its colour attachments (and colour 0
+  // with alpha to coverage, whose coverage comes from it), depth, stencil.
+  uint32_t targets = 0;
+  for (uint32_t i = 0; i < desc.renderTargetCount && i < 32; ++i) {
+    if (desc.renderTargetFormat[i] != plume::RenderFormat::UNKNOWN) {
+      targets |= 1u << i;
+    }
+  }
+  if (desc.alphaToCoverageEnabled) {
+    targets |= 1u;
+  }
+  const bool depth = plume::RenderFormatIsDepth(desc.depthTargetFormat);
+  const bool stencil = plume::RenderFormatIsStencil(desc.depthTargetFormat);
+  const msl::Interface& in = source.interface;
+  if ((in.color_outputs & ~targets) == 0 && (!in.writes_depth || depth) &&
+      (!in.writes_stencil || stencil)) {
+    return desc.pixelShader;
+  }
+  msl::Options options;
+  options.color_output_mask = targets;
+  options.frag_depth = depth;
+  options.frag_stencil = stencil;
+  auto& variant = metal_variants_[{source.hash, options.Key()}];
+  if (!variant) {
+    std::string error;
+    variant = backend::metal::CreateShader(device_.get(), source.spirv, source.size, options,
+                                           nullptr, error);
+    if (!variant) {
+      REXLOG_ERROR("[gpu] Metal: variant of the pixel shader of pipeline '{}' (outputs {:#x}, "
+                   "depth {}, stencil {}) failed: {}",
+                   name ? name : "?", targets, depth, stencil, error);
+      metal_variants_.erase({source.hash, options.Key()});
+      return nullptr;
+    }
+  }
+  return variant.get();
+}
+#endif
 
 backend::VideoMemory Device::QueryVideoMemory() const {
   return device_ ? backend::QueryVideoMemory(device_.get()) : backend::VideoMemory{};

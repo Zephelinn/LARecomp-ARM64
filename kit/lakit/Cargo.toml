@@ -1,0 +1,22 @@
+[package]
+name = "lakit"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.87"
+description = "LARecomp-ARM64 build kit: builds Midnight Club: Los Angeles for PC or Android from the player's own copy of the game"
+publish = false
+
+[dependencies]
+ring = "0.17"
+rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
+zip = { version = "2", default-features = false, features = ["deflate"] }
+ureq = { version = "2", default-features = false, features = ["tls"] }
+sha2 = "0.10"
+crc32fast = "1"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

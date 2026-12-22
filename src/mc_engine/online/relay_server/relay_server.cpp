@@ -1437,7 +1437,12 @@ void AnnounceLoop(uint16_t relay_port) {
 
 }  // namespace
 
+#ifdef LARECOMP_RELAY_EMBEDDED
+// android: run on a thread of the game (relay_host.cpp), with argv[0] a path in the folder for the relay's files.
+int LarecompRelayMain(int argc, char** argv) {
+#else
 int main(int argc, char** argv) {
+#endif
   std::setvbuf(stdout, nullptr, _IONBF, 0);
 
   // Host config -- set it in server.toml next to the exe (see server.toml.example)

@@ -228,8 +228,7 @@ void Pipelines::Initialize(Device& device, const GuestLayout& layout, ShaderStor
                    [](unsigned char ch) { return char(std::tolower(ch)); });
     cache_path_ = shaders.path().parent_path().parent_path() / "cache" /
                   std::format("mcla_gpu_pipelines_{}.bin", backend);
-    std::string other = BackendName(ActiveBackend() == Backend::kD3D12 ? Backend::kVulkan
-                                                                       : Backend::kD3D12);
+    std::string other = BackendName(OtherBackend(ActiveBackend()));
     std::transform(other.begin(), other.end(), other.begin(),
                    [](unsigned char ch) { return char(std::tolower(ch)); });
     other_cache_path_ = cache_path_.parent_path() / std::format("mcla_gpu_pipelines_{}.bin", other);
@@ -487,7 +486,7 @@ void Pipelines::LoadRecords() {
   // hash -- nothing of the API -- so what one API saw precaches the other.
   // The one exception is a static depth bias (D3D12 without dynamic bias),
   // part of the key: an API with a dynamic bias zeroes it.
-  const Backend other = ActiveBackend() == Backend::kD3D12 ? Backend::kVulkan : Backend::kD3D12;
+  const Backend other = OtherBackend(ActiveBackend());  // macos: Metal <-> Vulkan
   own_file_records_ = LoadFile(cache_path_, ActiveBackend(), false);
   LoadFile(other_cache_path_, other, dynamic_depth_bias_);
   loaded_records_ = records_.size();

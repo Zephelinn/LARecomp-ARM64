@@ -11,7 +11,13 @@
 #include "texture_format.h"
 
 #include <cstring>
+#if defined(__aarch64__)
+// android: SIMDe maps the SSE byte shuffles below to NEON
+#define SIMDE_ENABLE_NATIVE_ALIASES
+#include <simde/x86/sse4.1.h>
+#else
 #include <smmintrin.h>
+#endif
 
 #include <dxgiformat.h>
 

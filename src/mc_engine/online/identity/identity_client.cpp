@@ -90,7 +90,9 @@ int Exchange(socket_t s, const void* q, int qlen, void* a, int alen, uint8_t typ
             FD_SET(s, &set);
             const auto left =
                 std::chrono::duration_cast<std::chrono::microseconds>(deadline - Clock::now()).count();
-            timeval tv{long(left / 1000000), long(left % 1000000)};
+            timeval tv{};
+            tv.tv_sec = decltype(tv.tv_sec)(left / 1000000);  // macos: tv_usec is an int there
+            tv.tv_usec = decltype(tv.tv_usec)(left % 1000000);
             if (select(int(s) + 1, &set, nullptr, nullptr, &tv) <= 0) break;
             const int n = recv(s, static_cast<char*>(a), alen, 0);
             if (n < int(sizeof(browser::Header) + 4)) continue;

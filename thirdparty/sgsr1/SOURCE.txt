@@ -1,0 +1,4 @@
+Snapdragon Game Super Resolution 1 (SGSR1), the mobile header the shader uses, unchanged.
+Origin: https://github.com/SnapdragonGameStudios/snapdragon-gsr at d926f074bcb9d714e179f1ce0fcb9ee2eeb5074e
+        (sgsr/v1/include/hlsl/sgsr1_mobile.h; LICENSE saved as LICENSE.txt). BSD-3-Clause.
+Used by src/gpu/hlsl/sgsr1_ps.hlsl.

@@ -116,7 +116,10 @@ plume::RenderCommandList* FrameRing::FlushBatch() {
   current->end();
   open_ = false;
   const plume::RenderCommandList* lists[] = {current};
-  device_->queue()->executeCommandLists(lists, 1, nullptr, 0, nullptr, 0, nullptr);
+  {
+    std::lock_guard<std::mutex> lock(device_->queue_mutex());  // android: framegen.h
+    device_->queue()->executeCommandLists(lists, 1, nullptr, 0, nullptr, 0, nullptr);
+  }
   ++batch_flushes_;
   return OpenNextList();
 }
@@ -135,8 +138,11 @@ bool FrameRing::Submit(plume::RenderCommandSemaphore** waits, uint32_t wait_coun
   current->end();
   open_ = false;
   const plume::RenderCommandList* lists[] = {current};
-  device_->queue()->executeCommandLists(lists, 1, waits, wait_count, signals, signal_count,
-                                        s.fence.get());
+  {
+    std::lock_guard<std::mutex> lock(device_->queue_mutex());  // android: framegen.h
+    device_->queue()->executeCommandLists(lists, 1, waits, wait_count, signals, signal_count,
+                                          s.fence.get());
+  }
   s.submitted = true;
   s.serial = next_serial_++;
   return true;
@@ -202,7 +208,10 @@ void FrameRing::WaitIdle() {
     idle_list_->begin();
     idle_list_->end();
     const plume::RenderCommandList* lists[] = {idle_list_.get()};
-    device_->queue()->executeCommandLists(lists, 1, nullptr, 0, nullptr, 0, idle_fence_.get());
+    {
+      std::lock_guard<std::mutex> lock(device_->queue_mutex());  // android: framegen.h
+      device_->queue()->executeCommandLists(lists, 1, nullptr, 0, nullptr, 0, idle_fence_.get());
+    }
     const ScopedGpuWait wait;
     device_->queue()->waitForCommandFence(idle_fence_.get());
     // Every serial handed out so far belongs to a submission before the idle

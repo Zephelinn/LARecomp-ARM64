@@ -16,14 +16,21 @@
 
 #if defined(_WIN32)
 #include <intrin.h>
-#else
+#elif defined(__x86_64__)
 #include <x86intrin.h>
 #endif
 
 namespace mcla::gpu::cycles {
 
 inline uint64_t Now() {
+#if defined(__aarch64__)
+  // android: the generic timer's virtual count, ARM64's counterpart of the TSC (its rate is measured the same way).
+  uint64_t count;
+  asm volatile("mrs %0, cntvct_el0" : "=r"(count));
+  return count;
+#else
   return __rdtsc();
+#endif
 }
 
 // Nanoseconds per cycle, as last measured.

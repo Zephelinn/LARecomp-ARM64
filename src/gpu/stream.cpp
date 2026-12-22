@@ -21,11 +21,22 @@ namespace {
 // How long the consumer polls an empty stream before it sleeps. During a frame
 // the guest publishes a batch every few tens of microseconds; sleeping between
 // two batches would make every batch a syscall on the guest thread.
+#if defined(__ANDROID__)
+// android: a phone shares one thermal budget between CPU and GPU. Measured on a Galaxy S22+ in a System Link race
+// (GPU held at 220-285 MHz by thermal limits, 99 % busy): 17.8 % of the render thread's samples were this spin.
+// Batches still come every few tens of microseconds mid-frame, so 50 keeps catching them without a sleep.
+constexpr std::chrono::microseconds kSpinBeforeSleep{50};
+#else
 constexpr std::chrono::microseconds kSpinBeforeSleep{200};
+#endif
 
 inline void CpuRelax() {
 #if defined(_M_X64) || defined(__x86_64__)
   _mm_pause();
+#elif defined(__aarch64__)
+  // android: the ARM spin hint instead of sched_yield(), a syscall per poll -- measured on a Galaxy S22+ while
+  // driving: 17 % of the render thread's samples were sched_yield in this loop.
+  __asm__ __volatile__("yield" ::: "memory");
 #else
   std::this_thread::yield();
 #endif
@@ -254,7 +265,12 @@ bool CommandStream::WaitForWork(std::chrono::milliseconds timeout) {
   }
   const auto spin_until = std::chrono::steady_clock::now() + kSpinBeforeSleep;
   for (;;) {
-    for (int i = 0; i < 64; ++i) {
+#if defined(__aarch64__)
+    constexpr int kPollsPerClockRead = 512;  // the yield hint is ~ns, not a syscall
+#else
+    constexpr int kPollsPerClockRead = 64;
+#endif
+    for (int i = 0; i < kPollsPerClockRead; ++i) {
       if (stopped() || published_tail_.load(std::memory_order_acquire) != read_) {
         return true;
       }

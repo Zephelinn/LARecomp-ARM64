@@ -1682,7 +1682,10 @@ int64_t ResolveMemory::WriteBack(uint32_t address, uint32_t size,
   flush();
   list->end();
   const plume::RenderCommandList* lists[] = {list};
-  device_->queue()->executeCommandLists(lists, 1, nullptr, 0, nullptr, 0, readback_fence_.get());
+  {
+    std::lock_guard<std::mutex> lock(device_->queue_mutex());  // android: framegen.h
+    device_->queue()->executeCommandLists(lists, 1, nullptr, 0, nullptr, 0, readback_fence_.get());
+  }
   if (device_->CheckLost("lock write-back")) {
     return -1;
   }

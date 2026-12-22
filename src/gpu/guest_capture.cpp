@@ -561,7 +561,17 @@ void GuestCapture::AfterDraw(const GuestCallToken& token, const uint8_t* base, u
   if (!token.active || !enabled()) {
     return;
   }
-  const auto t0 = Clock::now();
+#if defined(__ANDROID__)
+  // android: the capture time is a statistic only (validation, frame trace); two clock reads on every draw were
+  // 2.7 % of the submit thread on a Galaxy S22+. One draw in 32 is timed and counted 32 times.
+  static thread_local uint32_t timing_tick = 0;
+  constexpr uint64_t kTimingStride = 32;
+  const bool timed = (timing_tick++ % kTimingStride) == 0;
+#else
+  constexpr uint64_t kTimingStride = 1;
+  constexpr bool timed = true;
+#endif
+  const auto t0 = timed ? Clock::now() : Clock::time_point{};
   std::lock_guard lock(mutex_);
   if (pending_.active && pending_.device == device) {
     FlushPendingInline(base, device, /*terminated=*/false);
@@ -585,7 +595,9 @@ void GuestCapture::AfterDraw(const GuestCallToken& token, const uint8_t* base, u
       ++frame_.draws;
     }
   }
-  frame_.capture_ns += ElapsedNs(t0);
+  if (timed) {
+    frame_.capture_ns += ElapsedNs(t0) * kTimingStride;
+  }
 }
 
 void GuestCapture::AfterBeginVertices(const GuestCallToken& token, const uint8_t* base,

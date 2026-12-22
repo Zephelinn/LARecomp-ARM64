@@ -6,6 +6,9 @@
 #include <random>
 
 #include <rex/cvar.h>
+#if (defined(__ANDROID__) || defined(__APPLE__)) && __has_include(<rex/system/mcla_online.h>)  // macos: as android
+#include <rex/system/mcla_online.h>
+#endif
 
 #ifdef _WIN32
 #include <winsock2.h>
@@ -195,7 +198,19 @@ void ConfiguredServer(std::string& host, uint16_t& port) {
         if (p > 0 && p < 65536) port = uint16_t(p);
         host.resize(colon);
     }
-    if (host.empty()) host = "127.0.0.1";
+#if (defined(__ANDROID__) || defined(__APPLE__)) && __has_include(<rex/system/mcla_online.h>)  // macos: as android
+    // android: empty or "auto" means the relay the SDK found on the network (or started here); asking 127.0.0.1
+    // on a device that joined another one's relay answered "no answer from the server's info service".
+    if (host.empty() || host == "auto") {
+        char found[64];
+        uint16_t found_port = 0;
+        if (rex::system::mcla_online::ServerEndpoint(found, sizeof(found), &found_port)) {
+            host = found;
+            port = found_port;
+        }
+    }
+#endif
+    if (host.empty() || host == "auto") host = "127.0.0.1";
 }
 
 }  // namespace larecomp::relay_info

@@ -35,6 +35,7 @@ add_library(larecomp_gpu OBJECT
     overlay.cpp
     pass_timing.cpp
     pipelines.cpp
+    framegen.cpp
     post.cpp
     present.cpp
     region_index.cpp
@@ -81,9 +82,66 @@ target_include_directories(larecomp_gpu PRIVATE
 )
 # plume first: see the note at the top.
 target_link_libraries(larecomp_gpu PRIVATE plume rex::runtime rex::renderdoc)
+# macos: Plume reaches the bundled MoltenVK through plume_custom_vk_loader (custom_driver_apple.cpp)
+if(APPLE)
+    message(FATAL_ERROR "LARecomp-ARM64 does not build for macOS (the Metal backend is not published; see upstream mzzvxm/LARecomp)")
+endif()
+# android: custom Vulkan drivers (Turnip) through adrenotools (custom_driver_android.cpp). The library lives next to
+# the build tree (LARECOMP_ADRENOTOOLS_DIR, default ../adrenotools next to this repository); without it the phone's driver runs.
+if(ANDROID)
+    set(LARECOMP_ADRENOTOOLS_DIR "${CMAKE_SOURCE_DIR}/../adrenotools" CACHE PATH "libadrenotools source")
+    if(EXISTS "${LARECOMP_ADRENOTOOLS_DIR}/CMakeLists.txt")
+        if(NOT TARGET adrenotools)
+            add_subdirectory("${LARECOMP_ADRENOTOOLS_DIR}" "${CMAKE_BINARY_DIR}/adrenotools")
+        endif()
+        target_sources(larecomp_gpu PRIVATE custom_driver_android.cpp)
+        target_link_libraries(larecomp_gpu PRIVATE adrenotools)
+        # the hooks are loaded at run time from the APK's native libraries (build-apk.sh packs them)
+        add_dependencies(larecomp_gpu main_hook hook_impl file_redirect_hook gsl_alloc_hook)
+    else()
+        message(STATUS "larecomp_gpu: no libadrenotools at ${LARECOMP_ADRENOTOOLS_DIR}: no custom driver support")
+    endif()
+endif()
 foreach(_backend IN LISTS LARECOMP_GPU_BACKENDS)
     target_compile_definitions(larecomp_gpu PRIVATE LARECOMP_GPU_HAS_${_backend}=1)
 endforeach()
+# macos: the Metal backend (backend_metal.h). It runs the Vulkan SPIR-V translated to MSL at run time by
+# SPIRV-Cross (Khronos, Apache-2.0), fetched at this pinned revision (the one MoltenVK 1.4.2 builds with);
+# FETCHCONTENT_SOURCE_DIR_SPIRV_CROSS points at a local copy instead. Only the core, GLSL and MSL parts.
+if("METAL" IN_LIST LARECOMP_GPU_BACKENDS)
+    include(FetchContent)
+    FetchContent_Declare(spirv_cross
+        URL https://github.com/KhronosGroup/SPIRV-Cross/archive/6c09849fe88c48eaed08413aa022aaa136a3a057.tar.gz
+        URL_HASH SHA256=b81b9956289950570953738e666a031ca32ff64e4fc925eba89f227c42109518)
+    set(SPIRV_CROSS_CLI OFF CACHE BOOL "" FORCE)
+    set(SPIRV_CROSS_ENABLE_TESTS OFF CACHE BOOL "" FORCE)
+    set(SPIRV_CROSS_ENABLE_GLSL ON CACHE BOOL "" FORCE)
+    set(SPIRV_CROSS_ENABLE_MSL ON CACHE BOOL "" FORCE)
+    set(SPIRV_CROSS_ENABLE_HLSL OFF CACHE BOOL "" FORCE)
+    set(SPIRV_CROSS_ENABLE_CPP OFF CACHE BOOL "" FORCE)
+    set(SPIRV_CROSS_ENABLE_REFLECT OFF CACHE BOOL "" FORCE)
+    set(SPIRV_CROSS_ENABLE_C_API OFF CACHE BOOL "" FORCE)
+    set(SPIRV_CROSS_ENABLE_UTIL OFF CACHE BOOL "" FORCE)
+    set(SPIRV_CROSS_SHARED OFF CACHE BOOL "" FORCE)
+    set(SPIRV_CROSS_STATIC ON CACHE BOOL "" FORCE)
+    set(SPIRV_CROSS_SKIP_INSTALL ON CACHE BOOL "" FORCE)
+    FetchContent_GetProperties(spirv_cross)
+    if(NOT spirv_cross_POPULATED)
+        FetchContent_Populate(spirv_cross)
+        add_subdirectory("${spirv_cross_SOURCE_DIR}" "${spirv_cross_BINARY_DIR}" EXCLUDE_FROM_ALL)
+    endif()
+    target_sources(larecomp_gpu PRIVATE backend_metal.cpp shader_msl.cpp)
+    # plume_metal.h needs metal-cpp, which plume keeps to itself.
+    target_include_directories(larecomp_gpu PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/../../thirdparty/plume/contrib/metal-cpp")
+    target_link_libraries(larecomp_gpu PRIVATE spirv-cross-msl spirv-cross-glsl spirv-cross-core)
+    # Linked into larecomp (an object library has no link step of its own): SPIRV-Cross, and the frameworks
+    # Plume's Metal backend calls once something references it.
+    target_link_libraries(larecomp_gpu INTERFACE
+        $<LINK_ONLY:spirv-cross-msl> $<LINK_ONLY:spirv-cross-glsl> $<LINK_ONLY:spirv-cross-core>
+        "-framework Metal" "-framework QuartzCore" "-framework Foundation" "-framework CoreFoundation"
+        "-framework IOKit")
+endif()
 # The same flags the SDK applies to its own object library (larecomp_recomp).
 rexglue_apply_target_settings(larecomp_gpu)
 
@@ -136,6 +194,10 @@ function(larecomp_gpu_host_shader STEM PROFILE)
         list(APPEND define_args -D "${_define}")
     endforeach()
     foreach(_backend IN LISTS LARECOMP_GPU_BACKENDS)
+        # macos: Metal translates the Vulkan SPIR-V at run time (shader_msl.h); no blob of its own.
+        if(_backend STREQUAL "METAL")
+            continue()
+        endif()
         if(_backend STREQUAL "D3D12")
             set(ext dxil)
             set(format_args "")
@@ -185,6 +247,14 @@ larecomp_gpu_host_shader(reduce_ps ps_6_0)
 larecomp_gpu_host_shader(fsr_easu_ps ps_6_0 HLSL_VERSION 2018)
 larecomp_gpu_host_shader(fsr_rcas_ps ps_6_0 HLSL_VERSION 2018)
 larecomp_gpu_host_shader(present_stretch_ps ps_6_0 SOURCE present_ps DEFINES PRESENT_NO_RAMP=1)
+# android: Snapdragon GSR1 (thirdparty/sgsr1), the one-pass alternative to FSR1.
+larecomp_gpu_host_shader(sgsr1_ps ps_6_0 HLSL_VERSION 2018)
+# android: frame generation (framegen.h).
+larecomp_gpu_host_shader(fg_pyramid_first_ps ps_6_0 SOURCE fg_pyramid_ps DEFINES FG_FIRST=1)
+larecomp_gpu_host_shader(fg_pyramid_ps ps_6_0 DEFINES FG_FIRST=0)
+larecomp_gpu_host_shader(fg_motion_ps ps_6_0)
+larecomp_gpu_host_shader(fg_order_ps ps_6_0)
+larecomp_gpu_host_shader(fg_interp_ps ps_6_0)
 # M6c.2/M6c.3: the scene's anti-aliasing before the UI -- the copy
 # (luma in alpha), FXAA 3.11, SMAA 1x's three passes.
 larecomp_gpu_host_shader(post_luma_ps ps_6_0)

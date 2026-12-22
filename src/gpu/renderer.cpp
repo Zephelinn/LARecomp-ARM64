@@ -21,6 +21,9 @@
 #include "native_gfx/nocp/guest_gpu.h"
 #include "native_window.h"
 #include "thread_load.h"
+#if defined(LARECOMP_GPU_HAS_METAL)
+#include "backend_metal.h"
+#endif
 #include "watch.h"
 
 REXCVAR_DEFINE_BOOL(
@@ -104,6 +107,8 @@ std::atomic<uint64_t> g_fence_wait_ns{0};
 // OnGuestLock); taken by the stats line.
 std::atomic<uint64_t> g_guest_locks{0};
 std::atomic<uint64_t> g_guest_locks_on_destinations{0};
+// Successful presents, for the FPS counter (gpu.h DisplayedFrames).
+std::atomic<uint64_t> g_displayed_frames{0};
 
 }  // namespace
 
@@ -171,6 +176,14 @@ bool Renderer::Initialize(rex::ui::Window* window, const Options& options,
                              swap_chain_.format());
   }
   if (ok) {
+    // android: frame generation is optional; the renderer runs without it.
+    framegen_ready_ = framegen_.Initialize(device_, passes_, edram_, pass_timing_, swap_chain_);
+    if (framegen_ready_) {
+      scene_.SetFrameGen(&framegen_);
+    } else {
+      REXLOG_ERROR("[gpu] framegen: could not be set up; mcla_gpu_framegen does nothing");
+      framegen_.Shutdown();
+    }
     flicker_probe_.Initialize(device_, frames_, swap_chain_.format());
     timing_.Initialize(device_);
     pass_timing_.Initialize(device_, REXCVAR_GET(mcla_gpu_pass_timing));
@@ -182,6 +195,7 @@ bool Renderer::Initialize(rex::ui::Window* window, const Options& options,
     ok = thread_.Start(*this, kIdlePeriod);
   }
   if (!ok) {
+    framegen_.Shutdown();
     capture_.Shutdown();
     pass_timing_.Shutdown();
     timing_.Shutdown();
@@ -254,6 +268,7 @@ void Renderer::Shutdown() {
   // 2. Drain. Every retirement is released here, release actions included,
   //    while all the components they name are still alive. Skipped by
   //    FrameRing when the device is lost.
+  framegen_.Shutdown();  // android: the presenter's queued presents first
   frames_.WaitIdle();
   // 3. Reverse creation order; the GPU is idle, so components destroy their
   //    objects directly. Ordered teardown rather than reblue's deliberate leak:
@@ -480,6 +495,9 @@ void Renderer::OnIdle() {
 bool Renderer::RebuildSwapChain() {
   // The back buffers are about to be released (and on D3D12 Release()d by
   // Plume's resize): nothing in flight may still write them.
+  if (framegen_ready_) {
+    framegen_.WaitIdle();  // android: nor be waiting in the presenter
+  }
   frames_.WaitIdle();
   return swap_chain_.Rebuild();
 }
@@ -496,8 +514,17 @@ void Renderer::ExecutePresent(PresentSource source) {
   if (source == PresentSource::kGuest) {
     guest_has_presented_ = true;
     last_guest_present_ = std::chrono::steady_clock::now();
+    if (framegen_ready_) {
+      framegen_.OnGuestPresent();
+    }
   }
-  swap_chain_.SetVsync(REXCVAR_GET(mcla_gpu_vsync));
+  // android: frame generation presents in FIFO: a generated frame queued behind a real one is
+  // shown after it, not replaced as MAILBOX would (framegen.h).
+  swap_chain_.SetVsync(REXCVAR_GET(mcla_gpu_vsync) ||
+                       (framegen_ready_ && framegen_.Wanted() && framegen_.WantsFifo()));
+  if (framegen_ready_ && framegen_.TakeRebuildRequest()) {
+    resize_requested_.store(true, std::memory_order_release);
+  }
 
   if (resize_requested_.exchange(false, std::memory_order_acq_rel) ||
       swap_chain_.NeedsRebuild()) {
@@ -509,6 +536,16 @@ void Renderer::ExecutePresent(PresentSource source) {
     // overlay uploads and deaths wait in the channel for the next frame.
     SubmitFrameWithoutPresent();
     ++skipped_;
+    return;
+  }
+  // android: frame generation (framegen.h).
+  const bool framegen = framegen_ready_ && framegen_.Wanted();
+  if (framegen_active_ && !framegen) {
+    framegen_.WaitIdle();
+  }
+  framegen_active_ = framegen;
+  if (framegen) {
+    ExecutePresentGenerated(source);
     return;
   }
 
@@ -556,6 +593,8 @@ void Renderer::ExecutePresent(PresentSource source) {
     if (!device_.CheckLost("swap chain present")) {
       resize_requested_.store(true, std::memory_order_release);
     }
+  } else {
+    NoteFrameDisplayed();
   }
   capture_.OnPresented();
   frames_.Advance();
@@ -569,6 +608,111 @@ void Renderer::ExecutePresent(PresentSource source) {
   }
   ReportFrameStats();
   overlay_host_->RequestPass();
+}
+
+// android: frame generation (framegen.h). The real frame, and the generated one when there is one,
+// into two back buffers in the frame's submission; the presenter shows them half a frame apart.
+void Renderer::ExecutePresentGenerated(PresentSource source) {
+  plume::RenderCommandList* list = OpenFrameList();
+  if (!list) {
+    ++skipped_;
+    return;
+  }
+  const uint32_t slot = frames_.slot();
+  scene_.EndFrame(list);
+  overlay_.Prepare(list, slot);
+  pass_timing_.Mark(list, "present");
+  present_.Prepare(list, slot, swap_chain_.width(), swap_chain_.height());
+  // The generated frame, from the front buffer the present just bound.
+  uint32_t generated_slot = kInvalidBindlessSlot;
+  const bool generate =
+      source == PresentSource::kGuest && present_.source_ready() &&
+      framegen_.Generate(list, present_.source_slot(), present_.source_width(),
+                         present_.source_height(), &generated_slot);
+  FrameGen::Job* job = framegen_.BeginJob();
+  if (!job) {
+    SubmitFrameWithoutPresent();
+    ++skipped_;
+    return;
+  }
+  uint32_t image = 0;
+  if (!swap_chain_.Acquire(frames_.acquire_semaphore(), &image)) {
+    // The rebuild waits for the presenter, which must not wait on this job.
+    framegen_.CancelJob(job);
+    if (!RebuildSwapChain()) {
+      device_.CheckLost("swap chain acquire");
+    }
+    SubmitFrameWithoutPresent();
+    ++skipped_;
+    return;
+  }
+  if (generate && framegen_.OnlyGenerated()) {
+    // The diagnostic: the generated frame in the real one's place.
+    present_.SetSourceOverride(generated_slot, present_.source_width(), present_.source_height());
+    present_.Prepare(list, slot, swap_chain_.width(), swap_chain_.height());
+    present_.ClearSourceOverride();
+  }
+  job->real_image = image;
+  DrawPresentInto(list, slot, image, true);
+  uint32_t generated_image = 0;
+  const bool want_generated = generate && !framegen_.OnlyGenerated();
+  if (want_generated && !swap_chain_.Acquire(job->acquire.get(), &generated_image)) {
+    framegen_.NoteAcquireFailure();
+  } else if (want_generated) {
+    present_.SetSourceOverride(generated_slot, present_.source_width(), present_.source_height());
+    present_.Prepare(list, slot, swap_chain_.width(), swap_chain_.height());
+    present_.ClearSourceOverride();
+    DrawPresentInto(list, slot, generated_image, false);
+    job->has_generated = true;
+    job->generated_image = generated_image;
+  }
+  timing_.Mark(list, slot, GpuTiming::kFrameEnd);
+  pass_timing_.CompleteFrame(list, slot);
+
+  plume::RenderCommandSemaphore* waits[] = {frames_.acquire_semaphore(), job->acquire.get()};
+  plume::RenderCommandSemaphore* signals[] = {swap_chain_.render_semaphore(image),
+                                              swap_chain_.render_semaphore(generated_image)};
+  const uint32_t count = job->has_generated ? 2 : 1;
+  if (!frames_.Submit(waits, count, signals, count)) {
+    framegen_.CancelJob(job);
+    frames_.Advance();
+    ++skipped_;
+    return;
+  }
+  timing_.OnSubmitted(slot);
+  pass_timing_.OnSubmitted(slot);
+  framegen_.SubmitJob(job);
+  capture_.OnPresented();
+  frames_.Advance();
+  upload_.ResetSlot(frames_.slot());
+  ++presented_;
+  if (source == PresentSource::kGuest) {
+    ++guest_presents_;
+  } else {
+    ++idle_presents_;
+  }
+  ReportFrameStats();
+  overlay_host_->RequestPass();
+}
+
+void Renderer::DrawPresentInto(plume::RenderCommandList* list, uint32_t slot, uint32_t image,
+                               bool timed) {
+  plume::RenderTexture* back = swap_chain_.texture(image);
+  list->barriers(plume::RenderBarrierStage::GRAPHICS,
+                 plume::RenderTextureBarrier(back, plume::RenderTextureLayout::COLOR_WRITE));
+  list->setFramebuffer(swap_chain_.framebuffer(image));
+  list->clearColor(0, plume::RenderColor(0.0f, 0.0f, 0.0f, 1.0f));
+  present_.Draw(list, swap_chain_.width(), swap_chain_.height());
+  if (timed) {
+    timing_.Mark(list, slot, GpuTiming::kOverlayBegin);
+  }
+  overlay_draws_ += overlay_.Draw(list, slot, swap_chain_.width(), swap_chain_.height());
+  if (timed) {
+    timing_.Mark(list, slot, GpuTiming::kOverlayEnd);
+  }
+  list->setFramebuffer(nullptr);
+  list->barriers(plume::RenderBarrierStage::GRAPHICS,
+                 plume::RenderTextureBarrier(back, plume::RenderTextureLayout::PRESENT));
 }
 
 void Renderer::RecordPresentPass(plume::RenderCommandList* list, uint32_t slot, uint32_t image,
@@ -636,6 +780,9 @@ void Renderer::ReportFrameStats() {
       stream.bytes_written() >> 20, stream.consumer_wakes(), stream.producer_waits());
   REXLOG_INFO("[gpu] {}", present_.TakeSummary());
   REXLOG_INFO("[gpu] {}", post_.TakeSummary());
+  if (framegen_ready_) {
+    REXLOG_INFO("[gpu] {}", framegen_.TakeSummary());  // android
+  }
   if (flicker_probe_.enabled()) {
     REXLOG_INFO("[gpu] {}", flicker_probe_.TakeSummary());
   }
@@ -680,6 +827,20 @@ Backend g_requested_backend = kDefaultBackend;
 // The SDK's graphics_backend -- the cvar that also picks the
 // emulated GPU's backend -- as a backend this build has.
 Backend RequestedBackend() {
+#if defined(LARECOMP_GPU_HAS_METAL)
+  // macos: mcla_gpu_backend picks the renderer's API (backend_metal.cpp); graphics_backend stays
+  // the SDK's own.
+  {
+    const std::string text = backend::metal::RequestedName();
+    if (text == "vulkan") {
+      return Backend::kVulkan;
+    }
+    if (text != "metal") {
+      REXLOG_ERROR("[gpu] mcla_gpu_backend = \"{}\" is not metal or vulkan; Metal runs", text);
+    }
+    return Backend::kMetal;
+  }
+#endif
   if (!rex::cvar::GetFlagInfo("graphics_backend")) {
     REXLOG_INFO("[gpu] this SDK has no graphics_backend cvar; {} runs",
                 BackendName(kDefaultBackend));
@@ -1013,6 +1174,14 @@ void RequestResize() {
   if (Renderer* r = g_active.load(std::memory_order_acquire)) {
     r->RequestResize();
   }
+}
+
+uint64_t DisplayedFrames() {
+  return g_displayed_frames.load(std::memory_order_relaxed);
+}
+
+void NoteFrameDisplayed() {
+  g_displayed_frames.fetch_add(1, std::memory_order_relaxed);
 }
 
 void Shutdown() {

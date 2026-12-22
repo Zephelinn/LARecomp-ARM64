@@ -164,6 +164,16 @@ void OnGuestSceneComposited(uint32_t bucket);
 // thread at the next present (an idle one if the guest is not swapping).
 void RequestResize();
 
+// --- frames on screen (the FPS counter, mc_engine/ui/fps_counter.h) ---------
+
+// Any thread: images handed to the window since startup, idle presents and
+// frame generation's generated frames included (what the player sees). 0 when
+// the mode is off.
+uint64_t DisplayedFrames();
+// A present that succeeded: the render thread's, or the frame generation
+// presenter's. Internal to src/gpu.
+void NoteFrameDisplayed();
+
 // UI thread, at app shutdown: stops the capture, disconnects the overlay passes,
 // stops the render thread (with a deadline), drains the GPU and releases every
 // GPU object, device last, then hands the retired fence back to the vblank

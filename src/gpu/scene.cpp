@@ -8,11 +8,7 @@
 #include <format>
 #include <string_view>
 
-#if defined(_WIN32)
-#include <intrin.h>
-#else
-#include <x86intrin.h>
-#endif
+#include "cycles.h"  // android: cycles::Now() instead of __rdtsc (the same TSC read on x86)
 
 #include <rex/cvar.h>
 #include <rex/graphics/pipeline/texture/util.h>
@@ -28,6 +24,7 @@
 #include "layout.h"
 #include "native_gfx/vertex_declaration.h"
 #include "pass_timing.h"
+#include "framegen.h"
 #include "post.h"
 #include "resolve.h"
 #include "resolve_memory.h"
@@ -338,13 +335,13 @@ void Scene::Initialize(UploadRing& upload, Pipelines& pipelines, Samplers& sampl
 
 void Scene::LapStart() {
   if (profile_) {
-    lap_ = __rdtsc();
+    lap_ = cycles::Now();
   }
 }
 
 void Scene::Lap(Stage stage) {
   if (profile_) {
-    const uint64_t now = __rdtsc();
+    const uint64_t now = cycles::Now();
     stage_cycles_[size_t(stage)] += now - lap_;
     lap_ = now;
   }
@@ -1785,7 +1782,8 @@ void Scene::OnComposite(const CompositeRecord&, plume::RenderCommandList* list) 
   // against what the frame draws after it (M6c.0).
   composite_census_.OnComposite(CompositeTarget(last_color0_));
   const PostAa::Mode mode = post_->FrameMode();
-  if (!last_color0_ || !list || mode == PostAa::Mode::kOff) {
+  const bool capture = framegen_ && framegen_->Wanted();  // android: framegen.h
+  if (!last_color0_ || !list || (mode == PostAa::Mode::kOff && !capture)) {
     return;
   }
   // The anti-aliasing reads and writes that target (M6c.2/M6c.3): the scene's
@@ -1794,7 +1792,15 @@ void Scene::OnComposite(const CompositeRecord&, plume::RenderCommandList* list) 
     list->setFramebuffer(nullptr);
     bound_.framebuffer = nullptr;
   }
-  if (post_->Apply(list, slot_, mode, *last_color0_, last_color0_width_, last_color0_height_)) {
+  bool recorded =
+      mode != PostAa::Mode::kOff &&
+      post_->Apply(list, slot_, mode, *last_color0_, last_color0_width_, last_color0_height_);
+  if (capture) {
+    // android: the anti-aliased scene, before the HUD, for frame generation.
+    framegen_->Capture(list, *last_color0_, last_color0_width_, last_color0_height_);
+    recorded = true;
+  }
+  if (recorded) {
     // It bound its own layout, pipelines, viewport and scissor: the next draw
     // binds everything again (the M6a caches skip nothing).
     ResetListState();

@@ -21,11 +21,15 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <Windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 #include "hooks.h"
 #include "hooks_internal.h"
 #include "larecomp_log.h"
+#include "../online/online_garage.h"
 
 // =============================================================================
 // Debug/dev command-line options (reactivated)
@@ -104,6 +108,7 @@ static bool EnsureDebugScratchWritable() {
         }
         return true;
 #else
+        // No cheap query on POSIX; the mprotect below succeeding is the evidence.
         return false;
 #endif
     };
@@ -130,6 +135,22 @@ static bool EnsureDebugScratchWritable() {
         LARECOMP_APP_INFO("[DbgOpt] scratch 0x{:08X}-0x{:08X} writable (host, was 0x{:X})",
                           lo, hi, uint32_t(old));
         return true;
+    }
+#endif
+
+#if !defined(_WIN32)
+    // android/macos: the image pages are mapped read-only on the host; the heap's Protect does not report it. Make
+    // the host pages read+write directly, aligned to the host page size (4 KB on Android, 16 KB on Apple Silicon:
+    // a few neighbouring image pages become writable too, which costs nothing -- nothing executes guest memory).
+    {
+        const uintptr_t page = static_cast<uintptr_t>(sysconf(_SC_PAGESIZE));
+        const uintptr_t start = reinterpret_cast<uintptr_t>(base + lo) & ~(page - 1);
+        const uintptr_t end = (reinterpret_cast<uintptr_t>(base + hi) + page - 1) & ~(page - 1);
+        if (mprotect(reinterpret_cast<void*>(start), end - start, PROT_READ | PROT_WRITE) == 0) {
+            state = State::kOk;
+            LARECOMP_APP_INFO("[DbgOpt] scratch 0x{:08X}-0x{:08X} writable (host mprotect)", lo, hi);
+            return true;
+        }
     }
 #endif
 
@@ -240,6 +261,16 @@ void ApplyPerfDebugOptions() {
     for (const auto& p : kPerfDebugOptions) {
         if (rex::cvar::GetFlagByName(p.cvar) != "true") continue;
         QueueDebugOption(p.option, "1");
+    }
+
+    // The online garage (online/online_garage.cpp): every car and upgrade, in a run that saves to its own folder.
+    // The story switches (unlockall, unlockcareer, unlockcities, unlockgarage) stay off.
+    if (larecomp::OnlineGarageActive()) {
+        for (const char* option : {"unlockvehicles", "unlockperfupgrades", "unlockparts", "unlockperformance",
+                                   "unlockcustomization"})
+            QueueDebugOption(option, "1");
+        // unlockvehicles only puts every car in the dealerships; the cash to buy them comes from `money`.
+        QueueDebugOption("money", "9999999");
     }
 }
 

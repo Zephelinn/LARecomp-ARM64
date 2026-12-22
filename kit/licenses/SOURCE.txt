@@ -1,0 +1,14 @@
+Source code of the programs and libraries in this kit
+
+- tools/rexglue.exe (ReXGlue SDK 0.10.0 codegen) links the PowerPC disassembler from GNU binutils
+  (thirdparty/disasm, GPL-2.0-or-later); rexglue.exe as a whole is therefore under GPL-2.0-or-later (GPL-2.0.txt).
+- tools/rexruntime.dll, pc/runtime/rexruntime.dll, android/lib/librexruntime.so contain libmspack and FFmpeg
+  (libavcodec, libavutil) statically, under LGPL-2.1 (libmspack-LGPL-2.1.txt, FFmpeg-LGPL-2.1.txt).
+- tools/rpf_dump.exe links libmspack's lzxd.c (LGPL-2.1).
+
+The source for all of them is the ReXGlue SDK v0.10.0 (https://github.com/rexglue/rexglue-sdk) with
+android/rexglue-sdk-0.10.0-android.patch, LAR-XenosRecomp (https://github.com/mzzvxm/LAR-XenosRecomp) with the
+patch in kit/, and rpf_dump in kit/rpf_dump, all in the LARecomp-ARM64 repository
+(https://github.com/Zephelinn/LARecomp-ARM64) at the tag of this kit's release. The build scripts are in kit/scripts.
+To relink against a changed LGPL library, rebuild rexruntime from that source; the game links it as a separate
+DLL / shared library.
